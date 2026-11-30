@@ -60,6 +60,7 @@ quotaguard/
 │   ├── lua/
 │   │   ├── check.lua        # the atomic admission script (spec below)
 │   │   ├── restore.lua      # raise a quota counter to a floor value atomically
+│   │   ├── renew.lua        # compare-and-extend advisory lock renewal
 │   │   └── unlock.lua       # compare-and-delete advisory lock release
 │   ├── routers/
 │   │   ├── health.py        # GET /health
@@ -71,6 +72,7 @@ quotaguard/
 │   │   ├── checker.py       # marshal ARGV, decode tuple, headers, fail-open/closed policy
 │   │   ├── keycache.py      # TTL cache: sha256(api_key) -> resolved key + effective limits
 │   │   ├── keys.py          # issue (secret gen + hash), override, revoke
+│   │   ├── lease.py         # background renewal of the rollup lock while a run is working
 │   │   ├── plans.py         # plan CRUD + validation bounds
 │   │   ├── usage.py         # live month (Redis GET) + history (rollups)
 │   │   ├── rollup.py        # advisory-locked rollup, restore, reconciliation

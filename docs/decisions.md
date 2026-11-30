@@ -166,3 +166,19 @@ Redis would test the mock. Tests use one session-scoped SQLite file migrated wit
 because the 100 ms production default is a latency budget, not a correctness bound, and rebuild
 the Redis pool per test because `redis.asyncio` connections bind to the event loop that created
 them.
+
+## 15. The rollup lock is a renewed lease
+
+The rollup lock's TTL (120 s) exists so that a crashed holder cannot block every later run, but
+without renewal it was also a silent deadline for a healthy run: a run that took longer (a large
+keyspace, a slow disk under SQLite, a Redis pause) lost the key mid-run, the next scheduler tick or
+a CLI invocation took the lock, and two runs overlapped. Overlap does not corrupt data, because
+rollups only move forward, but it doubles the work at exactly the moment the job is already slow.
+
+On acquisition a daemon thread (`app/services/lease.py`) now renews the key every third of its TTL
+with `renew.lua`, a compare-and-extend that resets the TTL only while the key still holds this
+run's token. Release stops the heartbeat before the compare-and-delete. A process that dies stops
+renewing, so the lock still expires one TTL later. A renewal that finds another token, or no key,
+logs `lock.lost` and stops for good, and never extends or deletes the other holder's key; a Redis
+error on one renewal is logged and retried on the next tick, since the key outlives two missed
+renewals.
