@@ -77,7 +77,7 @@ quotaguard/
 │   │   └── webhooks.py      # outbox enqueue + delivery with retries and signing
 │   ├── scheduler.py         # asyncio loops (rollup, webhook delivery), lifespan-managed
 │   └── cli.py               # python -m app.cli; argparse subcommands (in-process, no HTTP)
-├── migrations/              # Alembic: env.py, versions/0001_init.py, 0002_rollups_outbox.py
+├── migrations/              # Alembic: env.py, versions/0001_init.py, 0002_rollups_outbox.py, 0003_rollup_marker.py
 ├── tests/                   # see docs/testing.md
 ├── .github/workflows/ci.yml # lint + tests with a real Redis service container
 └── .env.example, alembic.ini, pyproject.toml, uv.lock, README.md
@@ -151,6 +151,7 @@ key-cache fill time.
 | month       | TEXT    | `YYYY-MM` (UTC)                                             |
 | used        | INTEGER | persisted month counter; only ever raised (monotonic upsert)|
 | quota_limit | INTEGER | effective monthly quota snapshotted at rollup time          |
+| marker_written | BOOLEAN | the Redis restore marker exists for this counter; `false` on rows from before markers |
 
 UNIQUE `(api_key_id, month)` - the rollup idempotency guarantee.
 
@@ -179,6 +180,7 @@ against concurrent enqueue and reconciliation.
 | `qg:s:{key_id}:{resource}`   | ZSET   | one member per admitted request, score = admit time in epoch microseconds | window + 60s |
 | `qg:q:{key_id}:{YYYY-MM}`    | STRING | integer used count for the month   | month end + 45 days |
 | `qg:f:{key_id}:{YYYY-MM}`    | STRING | `1` once the soft threshold fired  | month end + 45 days |
+| `qg:r:{key_id}:{YYYY-MM}`    | STRING | counter value the last rollup read (restore marker) | month end + 45 days |
 | `qg:lock:rollup`             | STRING | lock token                         | 120s |
 
 Memory bound per (key, resource): the bucket hash is two small fields; the ZSET can never exceed
@@ -299,10 +301,10 @@ on a different revision can render its own headers.
 | Failure | Handling |
 |---|---|
 | Redis unreachable, timeout, or command error on a check | Per-plan `redis_down_policy`: `fail_open` -> `allowed: true, degraded: true`, header fields null; `fail_closed` -> `allowed: false`, reason `redis_unavailable`, `degraded: true`. Both answer 200 within `REDIS_TIMEOUT_MS` + connect timeout and log `check.redis_down` at WARNING with the policy taken. A connect failure consumes nothing. A timeout or a connection dropped mid-reply is ambiguous: the script may already have consumed, and that charge stands. The client never retries the EVALSHA, so a check is charged at most once: under `fail_open` an admitted request may go uncharged or be charged once; under `fail_closed` a refused request may still be charged, which under-admits by that cost and never over-admits. `NOSCRIPT` after a Redis restart is not an outage (the script did not run): the registry reloads from `app/lua/` and retries the EVALSHA once; a second failure follows the policy. |
-| Redis data loss (restart without persistence, FLUSHALL) | Buckets and windows re-initialize full/empty: a bounded over-admission window equal to one burst + one sustained window, accepted and documented. Month counters restart at 0 but are restored by the next rollup run: `restore.lua` reads the current value and `INCRBY`s the shortfall to the persisted rollup value in one atomic script, so concurrent live increments are never lost and the counter is only ever raised. |
+| Redis data loss (restart without persistence, FLUSHALL) | Buckets and windows re-initialize full/empty: a bounded over-admission window equal to one burst + one sustained window, accepted and documented. Month counters restart at 0 and are restored by the next rollup run. Each rollup leaves a marker (`qg:r:`) holding the counter value it read; the counter only grows within one dataset, so a missing marker, or a counter below its marker, proves the counter restarted and holds only post-loss traffic. `restore.lua` then `INCRBY`s the persisted floor minus the surviving marker (0 when the marker is gone) in one atomic script, so the traffic admitted between the loss and the restore is counted on top of the floor instead of being absorbed by it, however far it has run. Usage admitted after the last rollup and before the loss is unknowable and stays lost (at most one rollup interval). After a rollback to an older snapshot the restore can over-count by the traffic between that snapshot's marker and the snapshot itself, which errs toward under-admitting. Rollup rows written before markers existed (`marker_written = false`) fall back to raising the counter to the floor. Only the current month (by Redis `TIME`) is written back; a restore that crosses the soft threshold sets the flag so reconciliation sends the warning. |
 | SQLite error on admin/usage/rollup | 500 `internal_error` (logged with detail); the check path is unaffected because resolved keys are cached. A cache-miss lookup that hits a database error also returns 500 - SQLite is a local file and no availability policy is built for it. |
 | Webhook endpoint down or non-2xx | Outbox row retried on the backoff schedule `min(30 * 2^(n-1), 3600)` seconds with jitter factor 0.8-1.2 up to `WEBHOOK_MAX_ATTEMPTS`; then `webhook.exhausted` is logged at ERROR and the row is kept undelivered for manual inspection. Delivery never blocks or slows the check path. |
-| Rollup overlap (scheduler + CLI, or a duplicate process) | Advisory lock `SET qg:lock:rollup <token> NX PX 120000`; the loser logs `rollup.skipped_locked` and exits. Release is compare-and-delete (`unlock.lua`) so an expired lock is never deleted by a stale holder. A run must finish within the lock TTL; the SCAN is batched (COUNT 500) and bounded by live key count. |
+| Rollup overlap (scheduler + CLI, or a duplicate process) | Advisory lock `SET qg:lock:rollup <token> NX PX 120000`; the loser logs `rollup.skipped_locked` and exits. Release is compare-and-delete (`unlock.lua`) so an expired lock is never deleted by a stale holder. A run must finish within the lock TTL; the SCAN is batched (COUNT 500), SQLite state is loaded in bulk, and counters are synced in pipelined batches of 500, so a run costs a handful of round trips per 500 live counters. Overlap is still safe: the marker moves in the same atomic script as any restore, so a second run sees nothing left to restore. |
 | Process crash between soft-flag SETNX and outbox insert | The flag is set but no webhook row exists; rollup reconciliation inserts the missing row (used >= threshold and no outbox row for key+month+kind). The outbox unique constraint makes hot-path enqueue and reconciliation race-safe. |
 | Month boundary during traffic | The month is derived per script run from Redis TIME; checks straddling the boundary atomically hit different month keys, no torn state. |
 | Key revoked or limits changed | The in-process cache is invalidated immediately by the admin mutation; worst-case staleness elsewhere is `KEY_CACHE_TTL_SECONDS`. |
@@ -319,8 +321,9 @@ on a different revision can render its own headers.
    under-credits by less than one microtoken and never accumulates.
 5. **Idempotent rollups.** Upsert on unique `(api_key_id, month)` with `used = max(existing,
    read)`; the counter is monotonic within a month, so replays and overlaps converge and never
-   lower a persisted value. The lock only prevents wasted work (but `restore.lua` runs solely
-   under it).
+   lower a persisted value. The lock only prevents wasted work: `restore.lua` moves the
+   counter's marker in the same atomic step as any restore, so overlapping runs cannot restore
+   the same loss twice.
 6. **At-most-once soft warning per key per month.** SETNX flag (exactly one crossing caller) +
    outbox unique constraint (dedupes enqueue vs reconciliation) + `delivered_at` terminality.
 7. **Bounded memory.** Window ZSETs are capped at `sustained_limit` members and trimmed every

@@ -120,9 +120,7 @@ script that charges and then outlives the timeout, and asserts exactly one charg
 `rollup run` copies monthly counters from Redis to SQLite under a Redis lock (`SET NX PX` with a
 random token, released by a compare-and-delete script), so concurrent runs skip instead of
 interleaving. Rollup rows only ever increase `used`, so overlapping or replayed runs cannot lower a
-persisted value. After Redis data loss, `restore.lua` raises a counter to the persisted floor with
-`INCRBY` of the shortfall, never `SET`, so live traffic arriving during the restore is not lost.
-Bugs found when the rollup path was first run against a real Redis:
+persisted value. Bugs found when the rollup path was first run against a real Redis:
 
 - Restore called the async script registry from the synchronous job, created a coroutine that was
   never awaited, and silently restored nothing.
@@ -131,6 +129,19 @@ Bugs found when the rollup path was first run against a real Redis:
   without live data, and always reported `soft_threshold_crossed: false` for history; history now
   excludes the current month, falls back to the current-month rollup when Redis lost it, and takes
   the flag from the webhook outbox.
+- Restore raised a lost counter only up to the persisted floor (`INCRBY floor - current`). That
+  absorbed every request admitted between the loss and the next rollup into the floor, and when a
+  busy key's post-loss traffic outran the floor before the rollup ran, nothing was restored at all
+  and the whole pre-loss month was forgotten: the key got its quota a second time. The counter
+  alone cannot tell "never lost" from "lost and refilled", so each rollup now leaves a marker
+  (`qg:r:{key_id}:{month}`) with the value it read, written in the same script that reads the
+  counter. A missing marker, or a counter below it, proves a restart, and the restore adds the
+  floor minus the surviving marker on top of whatever the counter holds. A boolean on the rollup
+  row says whether its marker was ever written, so rows from before the change keep the old rule
+  instead of being double counted on upgrade.
+- Restore walked every rollup row ever written, one SQL lookup and two Redis round trips each,
+  every five minutes, although the check script only ever reads the current month. It now
+  restores the current month only, loads keys and rollups in bulk, and pipelines the scripts.
 
 ## 12. Soft-threshold webhooks through a persistent outbox
 
