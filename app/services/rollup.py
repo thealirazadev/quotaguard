@@ -1,15 +1,34 @@
-"""Monthly quota rollup: scan Redis counters, upsert to SQLite idempotently, restore after loss."""
+"""Monthly quota rollup: persist Redis counters to SQLite and restore what Redis lost.
+
+One run, under the advisory lock:
+
+1. Name the current month from Redis TIME, the clock the check script uses.
+2. Collect the counters to sync: every ``qg:q:*`` key Redis still has, plus the
+   current-month rollups whose counter may have been lost with it.
+3. Load their keys and rollups from SQLite in bulk (no per-counter queries).
+4. Run ``restore.lua`` once per counter, pipelined per batch: it reads the counter,
+   adds back any persisted usage Redis lost, and moves the counter's marker.
+5. Upsert the values read (only ever raising ``rollups.used``), then reconcile soft
+   threshold flags that have no outbox row.
+
+Only the current month is restored. Earlier months are still persisted, but the check
+script never reads them again, so writing them back into Redis would buy nothing.
+"""
 
 import logging
 import uuid
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
+from typing import TypeVar
 
+from redis import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import and_, select
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.db import SessionLocal
 from app.models import ApiKey, Rollup, WebhookOutbox
@@ -21,25 +40,79 @@ logger = logging.getLogger("quotaguard.rollup")
 LOCK_KEY = "qg:lock:rollup"
 LUA_DIR = Path(__file__).resolve().parent.parent / "lua"
 
+LOCK_TIMEOUT_MS = 120_000  # 120 seconds
+QUOTA_PATTERN = "qg:q:*"
+FLAG_PATTERN = "qg:f:*"
+SCAN_COUNT = 500
+# Counters synced per pipeline round trip, and ids per SQL IN clause (SQLite caps bound
+# parameters at 999 on older builds).
+BATCH_SIZE = 500
+# Month keys outlive their month by 45 days so late rollups still read live data.
+MONTH_KEY_GRACE_SECONDS = 45 * 86400
+
+T = TypeVar("T")
+
 
 @cache
 def _lua(name: str) -> str:
     return (LUA_DIR / f"{name}.lua").read_text(encoding="utf-8")
 
 
-LOCK_TIMEOUT_MS = 120_000  # 120 seconds
-QUOTA_PATTERN = "qg:q:*"
-FLAG_PATTERN = "qg:f:*"
-SCAN_COUNT = 100
-
-
 class LockNotAcquired(Exception):
     """Raised when the advisory lock cannot be acquired."""
 
-    pass
+
+@dataclass(frozen=True)
+class CounterSync:
+    """One month counter to read, persist, and possibly restore."""
+
+    api_key: ApiKey
+    month: str
+    rollup: Rollup | None
+    restore: bool
+
+    def quota_limit(self) -> int:
+        return self.api_key.effective_limits()["monthly_quota"]
+
+    def soft_threshold(self) -> int:
+        pct = self.api_key.plan.quota_soft_pct
+        return self.quota_limit() * pct // 100 if pct > 0 else 0
+
+    def script_args(self) -> tuple[list[str], list[int | str]]:
+        key_id = self.api_key.key_id
+        floor = self.rollup.used if (self.restore and self.rollup is not None) else 0
+        legacy = self.rollup is not None and not self.rollup.marker_written
+        keys = [quota_key(key_id, self.month), marker_key(key_id, self.month)]
+        keys.append(flag_key(key_id, self.month))
+        year, month_number = int(self.month[:4]), int(self.month[5:7])
+        expire_at = month_end_seconds(year, month_number) + MONTH_KEY_GRACE_SECONDS
+        return keys, [floor, expire_at, self.soft_threshold(), 1 if legacy else 0]
 
 
-def acquire_lock(pool) -> str:
+def quota_key(key_id: str, month: str) -> str:
+    return f"qg:q:{key_id}:{month}"
+
+
+def marker_key(key_id: str, month: str) -> str:
+    return f"qg:r:{key_id}:{month}"
+
+
+def flag_key(key_id: str, month: str) -> str:
+    return f"qg:f:{key_id}:{month}"
+
+
+def _chunks(items: Iterable[T], size: int) -> Iterator[list[T]]:
+    chunk: list[T] = []
+    for item in items:
+        chunk.append(item)
+        if len(chunk) == size:
+            yield chunk
+            chunk = []
+    if chunk:
+        yield chunk
+
+
+def acquire_lock(pool: Redis) -> str:
     """Acquire the advisory lock, returning the token. Raises LockNotAcquired on failure."""
     token = str(uuid.uuid4())
     try:
@@ -51,7 +124,7 @@ def acquire_lock(pool) -> str:
         raise LockNotAcquired(f"Redis error: {exc.__class__.__name__}") from exc
 
 
-def release_lock(pool, token: str) -> None:
+def release_lock(pool: Redis, token: str) -> None:
     """Release the lock only if this run still holds it (compare-and-delete in unlock.lua)."""
     try:
         pool.eval(_lua("unlock"), 1, LOCK_KEY, token)
@@ -59,64 +132,38 @@ def release_lock(pool, token: str) -> None:
         logger.warning("failed to release rollup lock: %s", exc.__class__.__name__)
 
 
-def scan_quota_keys(pool) -> list[tuple[str, int]]:
-    """SCAN qg:q:* and return [(key, value), ...] of all quota counters."""
-    results = []
-    cursor = 0
-
-    try:
-        while True:
-            cursor, keys = pool.execute_command(
-                "SCAN", cursor, "MATCH", QUOTA_PATTERN, "COUNT", SCAN_COUNT
-            )
-            for key in keys:
-                value = pool.execute_command("GET", key)
-                if value is not None:
-                    results.append((key.decode() if isinstance(key, bytes) else key, int(value)))
-            if cursor == 0:
-                break
-    except RedisError as exc:
-        logger.exception("scan failed: %s", exc.__class__.__name__)
-        raise
-
-    return results
+def _scan(pool: Redis, pattern: str) -> list[str]:
+    keys: list[str] = []
+    for key in pool.scan_iter(match=pattern, count=SCAN_COUNT):
+        keys.append(key.decode() if isinstance(key, bytes) else key)
+    return keys
 
 
-def scan_flag_keys(pool) -> list[str]:
-    """SCAN qg:f:* and return list of all soft threshold flag keys."""
-    results = []
-    cursor = 0
+def scan_quota_keys(pool: Redis) -> list[str]:
+    """Names of every month counter Redis currently holds."""
+    return _scan(pool, QUOTA_PATTERN)
 
-    try:
-        while True:
-            cursor, keys = pool.execute_command(
-                "SCAN", cursor, "MATCH", FLAG_PATTERN, "COUNT", SCAN_COUNT
-            )
-            for key in keys:
-                results.append(key.decode() if isinstance(key, bytes) else key)
-            if cursor == 0:
-                break
-    except RedisError as exc:
-        logger.exception("scan flags failed: %s", exc.__class__.__name__)
-        raise
 
-    return results
+def scan_flag_keys(pool: Redis) -> list[str]:
+    """Names of every soft threshold flag Redis currently holds."""
+    return _scan(pool, FLAG_PATTERN)
+
+
+def _parse(key: str, kind: str) -> tuple[str, str] | None:
+    parts = key.split(":")
+    if len(parts) == 4 and parts[0] == "qg" and parts[1] == kind:
+        return (parts[2], parts[3])
+    return None
 
 
 def parse_quota_key(key: str) -> tuple[str, str] | None:
     """Parse qg:q:k_abc123:2026-07 -> (key_id, month). Returns None on parse failure."""
-    parts = key.split(":")
-    if len(parts) == 4 and parts[0] == "qg" and parts[1] == "q":
-        return (parts[2], parts[3])
-    return None
+    return _parse(key, "q")
 
 
 def parse_flag_key(key: str) -> tuple[str, str] | None:
     """Parse qg:f:k_abc123:2026-07 -> (key_id, month). Returns None on parse failure."""
-    parts = key.split(":")
-    if len(parts) == 4 and parts[0] == "qg" and parts[1] == "f":
-        return (parts[2], parts[3])
-    return None
+    return _parse(key, "f")
 
 
 def month_end_seconds(year: int, month: int) -> int:
@@ -128,44 +175,92 @@ def month_end_seconds(year: int, month: int) -> int:
     return int(next_month_date.timestamp())
 
 
-def upsert_rollup(db: Session, api_key_id: int, month: str, used: int, quota_limit: int) -> None:
-    """Idempotent upsert: only raise the used counter, never lower it."""
-    existing = db.scalar(
-        select(Rollup).where(and_(Rollup.api_key_id == api_key_id, Rollup.month == month))
-    )
-
-    if existing:
-        # Monotonic upsert: only raise the used counter.
-        if used > existing.used:
-            existing.used = used
-            existing.quota_limit = quota_limit
-            db.commit()
-    else:
-        db.add(Rollup(api_key_id=api_key_id, month=month, used=used, quota_limit=quota_limit))
-        db.commit()
+def redis_month(pool: Redis) -> str:
+    """The current UTC month by Redis TIME, so the rollup and the check script agree."""
+    seconds, _micros = pool.time()
+    return datetime.fromtimestamp(seconds, tz=UTC).strftime("%Y-%m")
 
 
-def restore_from_rollup(pool, key_id: str, month: str, rollup_value: int) -> int:
-    """Restore a quota counter from its rollup value if it was lost.
+def collect(db: Session, counter_names: Iterable[str], current_month: str) -> list[CounterSync]:
+    """Join Redis counters with current-month rollups, loading SQLite state in bulk."""
+    wanted: set[tuple[str, str]] = set()
+    for name in counter_names:
+        parsed = parse_quota_key(name)
+        if parsed is not None:
+            wanted.add(parsed)
 
-    Uses restore.lua for atomic restore: if the current value is below the rollup,
-    raise it to the rollup (delta-based INCRBY). Returns count of restored keys (0 or 1).
-    """
-    try:
-        year, month_num = int(month[:4]), int(month[5:7])
-        month_end = month_end_seconds(year, month_num)
+    # A current-month counter Redis lost entirely has no key left to scan; its rollup row
+    # is the only trace of it.
+    lost_candidates = db.execute(
+        select(ApiKey.key_id)
+        .join(Rollup, Rollup.api_key_id == ApiKey.id)
+        .where(Rollup.month == current_month)
+    ).scalars()
+    wanted.update((key_id, current_month) for key_id in lost_candidates)
 
-        redis_key = f"qg:q:{key_id}:{month}"
-        before = pool.execute_command("GET", redis_key)
-        after = int(pool.eval(_lua("restore"), 1, redis_key, rollup_value, month_end))
-        # The script only ever raises the counter, so a change means a restore happened.
-        return 1 if after > int(before or 0) else 0
-    except (RedisError, ValueError) as exc:
-        logger.warning("restore failed for %s %s: %s", key_id, month, exc.__class__.__name__)
-        return 0
+    keys_by_id: dict[str, ApiKey] = {}
+    for chunk in _chunks(sorted({key_id for key_id, _ in wanted}), BATCH_SIZE):
+        statement = select(ApiKey).options(joinedload(ApiKey.plan)).where(ApiKey.key_id.in_(chunk))
+        for api_key in db.scalars(statement):
+            keys_by_id[api_key.key_id] = api_key
+
+    rollups: dict[tuple[int, str], Rollup] = {}
+    for chunk in _chunks(sorted(key.id for key in keys_by_id.values()), BATCH_SIZE):
+        for row in db.scalars(select(Rollup).where(Rollup.api_key_id.in_(chunk))):
+            rollups[(row.api_key_id, row.month)] = row
+
+    syncs = []
+    for key_id, month in sorted(wanted):
+        api_key = keys_by_id.get(key_id)
+        if api_key is None:
+            continue  # a counter for a key SQLite no longer knows
+        syncs.append(
+            CounterSync(
+                api_key=api_key,
+                month=month,
+                rollup=rollups.get((api_key.id, month)),
+                restore=month == current_month,
+            )
+        )
+    return syncs
 
 
-def reconcile_soft_webhooks(db: Session, pool) -> int:
+def sync_batch(pool: Redis, syncs: list[CounterSync]) -> list[tuple[int, int]]:
+    """Run restore.lua for every counter in one pipelined round trip."""
+    script = pool.register_script(_lua("restore"))
+    pipe = pool.pipeline(transaction=False)
+    for sync in syncs:
+        keys, args = sync.script_args()
+        script(keys=keys, args=args, client=pipe)
+    return [(int(current), int(restored)) for current, restored in pipe.execute()]
+
+
+def apply_sync(db: Session, sync: CounterSync, used: int) -> bool:
+    """Monotonic upsert of one counter. Returns True when a row was written or raised."""
+    quota_limit = sync.quota_limit()
+    row = sync.rollup
+    if row is None:
+        if used <= 0:
+            return False
+        db.add(
+            Rollup(
+                api_key_id=sync.api_key.id,
+                month=sync.month,
+                used=used,
+                quota_limit=quota_limit,
+                marker_written=True,
+            )
+        )
+        return True
+    row.marker_written = True
+    if used > row.used:
+        row.used = used
+        row.quota_limit = quota_limit
+        return True
+    return False
+
+
+def reconcile_soft_webhooks(db: Session, pool: Redis) -> int:
     """Reconcile missed soft threshold webhooks.
 
     Scan qg:f:* flags. For each flag that exists but has no corresponding outbox row,
@@ -173,49 +268,40 @@ def reconcile_soft_webhooks(db: Session, pool) -> int:
     """
     reconciled = 0
     try:
-        flag_keys = scan_flag_keys(pool)
-        for flag_key in flag_keys:
-            parsed = parse_flag_key(flag_key)
-            if parsed is None:
-                continue
+        flagged = [parsed for name in scan_flag_keys(pool) if (parsed := parse_flag_key(name))]
+        if not flagged:
+            return 0
+        key_ids = sorted({key_id for key_id, _ in flagged})
+        keys_by_id: dict[str, ApiKey] = {}
+        for chunk in _chunks(key_ids, BATCH_SIZE):
+            statement = (
+                select(ApiKey).options(joinedload(ApiKey.plan)).where(ApiKey.key_id.in_(chunk))
+            )
+            for api_key in db.scalars(statement):
+                keys_by_id[api_key.key_id] = api_key
 
-            key_id, month = parsed
-            api_key = db.scalar(select(ApiKey).where(ApiKey.key_id == key_id))
-            if api_key is None:
-                continue
-
-            # Check if an outbox row already exists.
-            existing_outbox = db.scalar(
-                select(WebhookOutbox).where(
-                    and_(
-                        WebhookOutbox.api_key_id == api_key.id,
-                        WebhookOutbox.month == month,
-                        WebhookOutbox.kind == "quota_soft",
-                    )
+        enqueued: set[tuple[int, str]] = set()
+        for chunk in _chunks(sorted(key.id for key in keys_by_id.values()), BATCH_SIZE):
+            rows = db.execute(
+                select(WebhookOutbox.api_key_id, WebhookOutbox.month).where(
+                    WebhookOutbox.api_key_id.in_(chunk), WebhookOutbox.kind == webhooks.KIND
                 )
             )
+            enqueued.update((api_key_id, month) for api_key_id, month in rows)
 
-            if existing_outbox:
-                # Row already exists; no need to reconcile.
+        for key_id, month in flagged:
+            api_key = keys_by_id.get(key_id)
+            if api_key is None or (api_key.id, month) in enqueued:
                 continue
 
-            # Read the current quota counter from Redis.
-            quota_key = f"qg:q:{key_id}:{month}"
             try:
-                quota_value_str = pool.execute_command("GET", quota_key)
-                used = int(quota_value_str) if quota_value_str else 0
-            except Exception as exc:
+                raw_used = pool.get(quota_key(key_id, month))
+                used = int(raw_used) if raw_used else 0
+            except RedisError as exc:
                 logger.warning(
                     "failed to read quota for reconciliation: %s", exc.__class__.__name__
                 )
                 continue
-
-            # Build and enqueue the payload.
-            quota_limit = (
-                api_key.override_monthly_quota
-                if api_key.override_monthly_quota is not None
-                else api_key.plan.monthly_quota
-            )
 
             payload = webhooks.build_payload(
                 key_id=api_key.key_id,
@@ -223,76 +309,53 @@ def reconcile_soft_webhooks(db: Session, pool) -> int:
                 plan_slug=api_key.plan.slug,
                 month=month,
                 used=used,
-                quota=quota_limit,
+                quota=api_key.effective_limits()["monthly_quota"],
                 threshold_pct=api_key.plan.quota_soft_pct,
             )
-
-            # Attempt to insert the outbox row (unique constraint may catch a race).
-            try:
-                webhooks.enqueue(db, api_key.id, month, payload)
+            # The unique constraint settles a race with the check path's own enqueue.
+            if webhooks.enqueue(db, api_key.id, month, payload):
                 reconciled += 1
-            except Exception as exc:
-                logger.debug(
-                    "reconciliation enqueue failed (likely race): %s", exc.__class__.__name__
-                )
 
-    except Exception as exc:
+    except (RedisError, SQLAlchemyError) as exc:
+        db.rollback()
         logger.exception("reconcile soft webhooks error: %s", exc.__class__.__name__)
 
     return reconciled
 
 
 def run() -> dict[str, int]:
-    """Run the rollup job. Returns stats."""
+    """Run the rollup job under the advisory lock. Returns stats."""
     pool = get_pool()
     db = SessionLocal()
     lock_token = None
-    stats = {
-        "scanned": 0,
-        "upserted": 0,
-        "restored": 0,
-        "reconciled": 0,
-    }
+    stats = {"scanned": 0, "upserted": 0, "restored": 0, "reconciled": 0}
 
     try:
-        # Acquire lock.
         lock_token = acquire_lock(pool)
+        current_month = redis_month(pool)
+        counter_names = scan_quota_keys(pool)
+        stats["scanned"] = len(counter_names)
 
-        # SCAN Redis quota keys.
-        quota_keys = scan_quota_keys(pool)
-        stats["scanned"] = len(quota_keys)
+        for batch in _chunks(collect(db, counter_names, current_month), BATCH_SIZE):
+            results = sync_batch(pool, batch)
+            for sync, (used, restored) in zip(batch, results, strict=True):
+                if restored:
+                    stats["restored"] += 1
+                    logger.warning(
+                        "quota counter restored",
+                        extra={
+                            "event": "rollup.restored",
+                            "key_id": sync.api_key.key_id,
+                            "month": sync.month,
+                            "restored": restored,
+                        },
+                    )
+                if apply_sync(db, sync, used):
+                    stats["upserted"] += 1
+            # Committed per batch: the markers for this batch are already in Redis, and
+            # a row left unmarked only falls back to the pre-marker restore rule.
+            db.commit()
 
-        # For each key, find the api_key_id and upsert.
-        for redis_key, redis_value in quota_keys:
-            parsed = parse_quota_key(redis_key)
-            if parsed is None:
-                continue
-
-            key_id, month = parsed
-            api_key = db.scalar(select(ApiKey).where(ApiKey.key_id == key_id))
-            if api_key is None:
-                continue
-
-            # Get the effective quota limit (override or plan).
-            quota_limit = (
-                api_key.override_monthly_quota
-                if api_key.override_monthly_quota is not None
-                else api_key.plan.monthly_quota
-            )
-
-            upsert_rollup(db, api_key.id, month, redis_value, quota_limit)
-            stats["upserted"] += 1
-
-        # Then restore counters that Redis lost from their rollups.
-        rollups = db.query(Rollup).all()
-        for rollup in rollups:
-            api_key = db.scalar(select(ApiKey).where(ApiKey.id == rollup.api_key_id))
-            if api_key is None:
-                continue
-            restored = restore_from_rollup(pool, api_key.key_id, rollup.month, rollup.used)
-            stats["restored"] += restored
-
-        # Finally, reconcile soft threshold webhooks that were never enqueued.
         stats["reconciled"] = reconcile_soft_webhooks(db, pool)
 
     except SQLAlchemyError as exc:

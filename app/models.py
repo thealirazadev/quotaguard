@@ -3,6 +3,7 @@
 from datetime import UTC, datetime
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -10,6 +11,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
     func,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -126,6 +128,12 @@ class Rollup(Base):
     month: Mapped[str] = mapped_column(String(7), nullable=False)
     used: Mapped[int] = mapped_column(Integer, nullable=False)
     quota_limit: Mapped[int] = mapped_column(Integer, nullable=False)
+    # True once a rollup has written the Redis marker for this counter (restore.lua). Rows
+    # from before markers existed stay False, and their restore falls back to raising the
+    # counter to `used`, because a missing marker on them does not prove data loss.
+    marker_written: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
 
 
 class WebhookOutbox(Base):

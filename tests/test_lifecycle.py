@@ -3,8 +3,9 @@
 import json
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
+from app.db import engine
 from app.models import Rollup, WebhookOutbox
 from app.redis_client import get_pool
 from app.schemas.plans import PlanCreateRequest
@@ -58,13 +59,14 @@ def test_rollup_is_idempotent_and_never_lowers_a_persisted_value(db, pool, key):
     rollup.run()
     rollup.run()
     assert rollups(db) == [(get_current_month(), 7)]
+    assert int(pool.get(counter(key.key_id))) == 7  # repeated runs restore nothing
 
-    pool.set(counter(key.key_id), 3)  # a stale or partially restored counter
+    pool.incrby(counter(key.key_id), 2)
     rollup.run()
-    assert rollups(db) == [(get_current_month(), 7)]
+    assert rollups(db) == [(get_current_month(), 9)]
 
 
-def test_restore_raises_a_lost_counter_back_to_the_rollup(db, pool, key):
+def test_restore_keeps_traffic_that_arrived_after_the_loss(db, pool, key):
     pool.set(counter(key.key_id), 9)
     rollup.run()
     pool.flushdb()
@@ -73,8 +75,46 @@ def test_restore_raises_a_lost_counter_back_to_the_rollup(db, pool, key):
     stats = rollup.run()
 
     assert stats["restored"] == 1
-    assert int(pool.get(counter(key.key_id))) == 9
+    assert int(pool.get(counter(key.key_id))) == 10
     assert pool.ttl(counter(key.key_id)) > 0
+    assert rollups(db) == [(get_current_month(), 10)]
+    assert rollup.run()["restored"] == 0
+    assert int(pool.get(counter(key.key_id))) == 10
+
+
+def test_restore_still_happens_when_post_loss_traffic_passed_the_floor(db, pool, key):
+    # The old rule only raised a counter below its floor, so a busy key that outran the
+    # floor before the next rollup silently lost its whole pre-loss usage.
+    pool.set(counter(key.key_id), 9)
+    rollup.run()
+    pool.flushdb()
+    pool.incrby(counter(key.key_id), 12)
+
+    assert rollup.run()["restored"] == 1
+    assert int(pool.get(counter(key.key_id))) == 21
+    assert rollups(db) == [(get_current_month(), 21)]
+
+
+def test_a_counter_lost_without_new_traffic_is_restored_from_sqlite(db, pool, key):
+    pool.set(counter(key.key_id), 6)
+    rollup.run()
+    pool.flushdb()
+
+    stats = rollup.run()
+
+    assert (stats["scanned"], stats["restored"]) == (0, 1)
+    assert int(pool.get(counter(key.key_id))) == 6
+
+
+def test_a_counter_reset_on_its_own_is_counted_on_top_of_the_floor(db, pool, key):
+    pool.set(counter(key.key_id), 7)
+    rollup.run()
+    pool.set(counter(key.key_id), 3)  # the counter restarted, its marker survived
+
+    rollup.run()
+
+    assert int(pool.get(counter(key.key_id))) == 10
+    assert rollups(db) == [(get_current_month(), 10)]
 
 
 def test_a_counter_at_or_above_its_rollup_is_left_alone(db, pool, key):
@@ -83,6 +123,82 @@ def test_a_counter_at_or_above_its_rollup_is_left_alone(db, pool, key):
     pool.incrby(counter(key.key_id), 2)
     assert rollup.run()["restored"] == 0
     assert int(pool.get(counter(key.key_id))) == 7
+
+
+def test_rows_from_before_markers_are_not_double_counted(db, pool, key):
+    month = get_current_month()
+    db.add(Rollup(api_key_id=key.id, month=month, used=5, quota_limit=10))
+    db.commit()
+    pool.set(counter(key.key_id), 6)  # live counter, no marker yet
+
+    assert rollup.run()["restored"] == 0
+    assert int(pool.get(counter(key.key_id))) == 6
+    assert rollups(db) == [(month, 6)]
+    assert db.scalar(select(Rollup.marker_written)) is True
+
+
+def test_a_legacy_row_still_raises_a_lost_counter_to_its_floor(db, pool, key):
+    month = get_current_month()
+    db.add(Rollup(api_key_id=key.id, month=month, used=5, quota_limit=10))
+    db.commit()
+    pool.set(counter(key.key_id), 2)
+
+    assert rollup.run()["restored"] == 1
+    assert int(pool.get(counter(key.key_id))) == 5
+
+
+def test_only_the_current_month_is_written_back(db, pool, key):
+    db.add(Rollup(api_key_id=key.id, month="2025-01", used=4, quota_limit=10))
+    db.commit()
+
+    assert rollup.run()["restored"] == 0
+    assert pool.exists(counter(key.key_id, "2025-01")) == 0
+
+
+def test_a_restore_that_crosses_the_soft_threshold_enqueues_the_warning(db, pool, key):
+    pool.set(counter(key.key_id), 5)  # soft threshold is 8 (80% of 10)
+    rollup.run()
+    pool.flushdb()
+    pool.incrby(counter(key.key_id), 4)
+
+    stats = rollup.run()
+
+    assert int(pool.get(counter(key.key_id))) == 9
+    assert stats["reconciled"] == 1
+    rows = db.scalars(select(WebhookOutbox)).all()
+    assert len(rows) == 1
+    assert json.loads(rows[0].payload)["used"] == 9
+
+
+def test_sql_statements_do_not_grow_with_the_number_of_counters(db, pool, key):
+    def statements_for_one_run() -> int:
+        seen: list[str] = []
+
+        def record(conn, cursor, statement, parameters, context, executemany):
+            seen.append(statement)
+
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            rollup.run()
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+        return len(seen)
+
+    pool.set(counter(key.key_id), 1)
+    rollup.run()
+    pool.incrby(counter(key.key_id), 1)
+    one = statements_for_one_run()
+
+    for index in range(20):
+        extra, _ = keys_service.issue_key(db, "trial", f"bulk {index}")
+        pool.set(counter(extra.key_id), 1)
+    rollup.run()
+    for extra_key in pool.scan_iter(match="qg:q:*"):
+        pool.incrby(extra_key, 1)
+    many = statements_for_one_run()
+
+    # Inserts and updates are batched per flush; selects must not be issued per counter.
+    assert many - one < 5
 
 
 def test_a_held_lock_skips_the_run_and_is_not_released_by_it(db, pool, key):
