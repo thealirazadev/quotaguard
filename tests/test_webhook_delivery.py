@@ -7,10 +7,10 @@ from datetime import UTC, timedelta
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.config import get_settings
-from app.models import WebhookOutbox, utcnow
+from app.models import ApiKey, Plan, WebhookOutbox, utcnow
 from app.schemas.plans import PlanCreateRequest, PlanUpdateRequest
 from app.services import keys as keys_service
 from app.services import plans as plans_service
@@ -83,7 +83,86 @@ def test_a_2xx_marks_the_row_delivered_with_a_valid_signature(
     expected = "sha256=" + hmac.new(b"whsec", request.content, hashlib.sha256).hexdigest()
     assert request.headers["X-QuotaGuard-Signature"] == expected
     assert request.headers["X-QuotaGuard-Event"] == "quota.soft_threshold"
+    assert request.headers["X-QuotaGuard-Attempt"] == "1"
     assert stored(db).delivered_at is not None
+
+
+def test_retries_carry_the_same_delivery_id_and_count_attempts(db, outbox_row, endpoint):
+    received, replies = endpoint
+    replies.append(500)
+
+    webhooks.deliver_webhooks()
+    row = stored(db)
+    row.next_attempt_at = utcnow() - timedelta(seconds=1)
+    db.commit()
+    webhooks.deliver_webhooks()
+
+    key_id = db.scalar(select(ApiKey.key_id))
+    ids = {request.headers["X-QuotaGuard-Delivery"] for request in received}
+    assert ids == {f"quota_soft:{key_id}:2026-11"}
+    assert [request.headers["X-QuotaGuard-Attempt"] for request in received] == ["1", "2"]
+    assert stored(db).delivered_at is not None
+
+
+def _store_unvalidated_url(db, slug: str, url: str) -> None:
+    """Plans written before URL parsing was validated can still hold a broken URL."""
+    db.execute(update(Plan).where(Plan.slug == slug).values(webhook_url=url))
+    db.commit()
+
+
+def test_a_url_the_client_cannot_parse_does_not_stall_the_queue(db, endpoint, monkeypatch):
+    # Due first, so it heads every batch: an exception escaping delivery used to abort the
+    # pass before any other row was tried, on every pass, forever.
+    _plan_with_due_row(db, "broken", "http://hooks.test/broken", timedelta(hours=1))
+    _store_unvalidated_url(db, "broken", "http://[::1")
+    _plan_with_due_row(db, "healthy", "http://hooks.test/healthy", timedelta(seconds=1))
+    received, _ = endpoint
+
+    assert webhooks.deliver_webhooks() == 2
+
+    assert [str(request.url) for request in received] == ["http://hooks.test/healthy"]
+    db.expire_all()
+    rows = {row.api_key_id: row for row in db.scalars(select(WebhookOutbox))}
+    broken = next(row for row in rows.values() if row.delivered_at is None)
+    assert (broken.attempts, broken.last_error) == (1, "InvalidURL")
+    assert broken.next_attempt_at.replace(tzinfo=UTC) > utcnow()
+
+
+def test_an_unexpected_error_costs_one_attempt_and_is_logged(db, outbox_row, monkeypatch, caplog):
+    webhook_logger = logging.getLogger("quotaguard.webhooks")
+    monkeypatch.setattr(webhook_logger, "disabled", False)
+
+    def explode(request: httpx.Request) -> httpx.Response:
+        raise RuntimeError("receiver library bug")
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        webhooks.httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(explode))
+    )
+
+    with caplog.at_level(logging.ERROR):
+        assert webhooks.deliver_webhooks() == 1
+
+    assert (stored(db).attempts, stored(db).last_error) == (1, "RuntimeError")
+    assert any("webhook delivery raised" in r.getMessage() for r in caplog.records)
+
+
+def test_redirects_are_not_followed(db, outbox_row, monkeypatch):
+    seen: list[str] = []
+
+    def redirect(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(307, headers={"Location": "http://elsewhere.test/steal"})
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        webhooks.httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(redirect))
+    )
+
+    webhooks.deliver_webhooks()
+
+    assert seen == ["http://hooks.test/quota"]
+    assert stored(db).last_error == "HTTP 307"
 
 
 def test_failures_back_off_and_exhaustion_is_logged_once(

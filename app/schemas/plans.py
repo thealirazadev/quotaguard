@@ -7,6 +7,7 @@ They keep every intermediate in the Lua admission arithmetic well below 2^53
 from datetime import datetime
 from typing import Annotated, Literal
 
+import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
 
 from app.models import to_iso_utc
@@ -24,8 +25,23 @@ RedisDownPolicy = Literal["fail_open", "fail_closed"]
 
 
 def _validate_webhook_url(value: str | None) -> str | None:
-    if value is not None and not value.startswith(("http://", "https://")):
-        raise ValueError("must be an http or https URL")
+    """Parse the URL the way the delivery client will, so a bad one fails at write time.
+
+    A prefix check let through values such as ``http://[::1`` that only failed when the
+    first webhook was sent, long after the admin call that stored them succeeded.
+    """
+    if value is None:
+        return None
+    if value != value.strip() or any(ord(char) < 0x21 or ord(char) == 0x7F for char in value):
+        raise ValueError("must be an http or https URL without spaces or control characters")
+    try:
+        url = httpx.URL(value)
+    except (httpx.InvalidURL, ValueError, TypeError) as exc:
+        raise ValueError("must be a valid http or https URL") from exc
+    if url.scheme not in ("http", "https") or not url.host:
+        raise ValueError("must be an http or https URL with a host")
+    if url.port is not None and not 1 <= url.port <= 65535:
+        raise ValueError("must use a port between 1 and 65535")
     return value
 
 
