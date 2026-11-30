@@ -293,6 +293,8 @@ POST <plan.webhook_url>
 Content-Type: application/json
 User-Agent: quotaguard/1.0
 X-QuotaGuard-Event: quota.soft_threshold
+X-QuotaGuard-Delivery: quota_soft:<key_id>:<YYYY-MM>   (same on every retry of this event)
+X-QuotaGuard-Attempt: <1-based attempt number>
 X-QuotaGuard-Signature: sha256=<hex hmac_sha256(QG_WEBHOOK_SECRET, body)>   (only when secret set)
 
 {
@@ -310,9 +312,15 @@ X-QuotaGuard-Signature: sha256=<hex hmac_sha256(QG_WEBHOOK_SECRET, body)>   (onl
 
 Any 2xx within `WEBHOOK_TIMEOUT_SECONDS` marks it delivered. Anything else is retried on the
 backoff schedule (`min(30 * 2^(n-1), 3600)` seconds, jitter 0.8-1.2) up to
-`WEBHOOK_MAX_ATTEMPTS`, then parked with `webhook.exhausted` logged. Receivers should verify the
-signature (constant-time) when a secret is configured and treat duplicate `(key_id, month)`
-events as no-ops - delivery is at-least-once in crash corners, uniqueness is per enqueue.
+`WEBHOOK_MAX_ATTEMPTS`, then parked with `webhook.exhausted` logged. Redirects are not followed:
+a 3xx is a failed attempt, so the signed body only reaches the configured URL. Any other failure
+on one row (an unreachable host, a URL the client cannot parse, an unexpected error) costs that row
+one attempt and the pass moves on to the next row. Receivers should verify the signature
+(constant-time) when a secret is configured and treat a repeated `X-QuotaGuard-Delivery` value as
+a no-op - delivery is at-least-once in crash corners, uniqueness is per enqueue.
+
+`webhook_url` is parsed on every plan write the same way the delivery client parses it: it must be
+`http` or `https` with a host, a port in 1-65535, and no spaces or control characters.
 
 ---
 
