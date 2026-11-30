@@ -11,6 +11,7 @@ retry timeouts by default), and the caller applies the plan's Redis-down policy.
 """
 
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -106,6 +107,16 @@ def get_pool() -> redis.Redis:
             decode_responses=True,
         )
     return _pool
+
+
+def redis_month(client: redis.Redis) -> str:
+    """The current UTC month (YYYY-MM) by Redis TIME, the clock the check script charges by.
+
+    Background jobs and reports that name "the current month" must use this rather than the
+    host clock, or around a month boundary they read a different counter than checks write.
+    """
+    seconds, _micros = client.time()
+    return datetime.fromtimestamp(seconds, tz=UTC).strftime("%Y-%m")
 
 
 def get_registry() -> ScriptRegistry:

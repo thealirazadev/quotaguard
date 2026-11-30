@@ -61,6 +61,10 @@ month     used       quota      remaining   source
 2026-05   287,340    500,000    212,660     rollup
 ```
 
+When Redis is unreachable, `usage` still prints the persisted months and writes one line to
+stderr first: `warning: Redis is unreachable, so the current month shows its last rollup and may
+be behind.` With `--json` the same condition is `"degraded": true` in the payload.
+
 ### Color, errors, exit codes
 
 - ANSI color only when stdout is a TTY and `NO_COLOR` is unset: red for `error:`, yellow for
