@@ -93,7 +93,14 @@ event loop never blocks on SQLite. Two bugs found in review:
   so a revoked key kept resolving as live for a full TTL. Each store now carries the invalidation
   generation it was read under and is dropped if the generation moved.
 - The cache had no size bound, so an unauthenticated caller sending distinct random secrets could
-  grow process memory without limit. Past 10,000 entries the cache is dropped whole.
+  grow process memory without limit. Cached misses now live in their own map and only that map
+  is dropped past 10,000 entries; an earlier version dropped the whole cache, which let the same
+  flood evict every real key and push all live traffic back onto SQLite.
+- Every request that missed at the same moment ran its own SQLite lookup, so each TTL expiry of a
+  hot key queued one threadpool job per in-flight request on the check path. Concurrent misses on
+  one secret now share a single lookup. A request that arrives after an invalidation never joins a
+  lookup started before it, so the revoke rule above still holds, and the shared lookup is
+  shielded so one cancelled request cannot fail the others.
 
 ## 10. Redis outage policy is per plan
 
