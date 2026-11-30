@@ -294,6 +294,9 @@ Content-Type: application/json
 User-Agent: quotaguard/1.0
 X-QuotaGuard-Event: quota.soft_threshold
 X-QuotaGuard-Signature: sha256=<hex hmac_sha256(QG_WEBHOOK_SECRET, body)>   (only when secret set)
+X-QuotaGuard-Timestamp: <unix seconds this attempt was sent>                 (only when secret set)
+X-QuotaGuard-Signature-V2: sha256=<hex hmac_sha256(QG_WEBHOOK_SECRET, "<timestamp>." + body)>
+                                                                             (only when secret set)
 
 {
   "event": "quota.soft_threshold",
@@ -307,6 +310,27 @@ X-QuotaGuard-Signature: sha256=<hex hmac_sha256(QG_WEBHOOK_SECRET, body)>   (onl
   "sent_at": "2026-07-27T09:14:03Z"
 }
 ```
+
+### Verifying a delivery
+
+`X-QuotaGuard-Signature` signs the body alone, so it proves who sent a body but not when: anyone
+who captures one delivery can send it again at any later time and it still verifies. It is kept,
+byte for byte, so receivers written against it keep working, but new receivers should verify the
+V2 pair instead. Every attempt, including each retry, is signed with a fresh timestamp, so the
+pair can be checked against a short window:
+
+1. Read the raw request body as bytes, before any JSON parsing or re-encoding.
+2. Require `X-QuotaGuard-Timestamp` to be ASCII digits and within a tolerance of the receiver's
+   own clock in either direction; 300 seconds is a good default. Reject anything outside it.
+3. Compute `"sha256=" + hex(hmac_sha256(secret, timestamp_header + "." + body))`, using the
+   timestamp header exactly as received, and compare it to `X-QuotaGuard-Signature-V2` in
+   constant time.
+
+`app/services/signing.py` has the reference check (`verify`), standard library only. The window
+bounds a replay to a few minutes; to make even that harmless, also treat a repeated
+`(key_id, month)` event as a no-op, as below. `sent_at` in the body is frozen when the event is
+queued and is the same on every retry, so it is not a freshness signal. Receivers on the old
+header can migrate at their own pace: both headers are sent on every signed attempt.
 
 Any 2xx within `WEBHOOK_TIMEOUT_SECONDS` marks it delivered. Anything else is retried on the
 backoff schedule (`min(30 * 2^(n-1), 3600)` seconds, jitter 0.8-1.2) up to

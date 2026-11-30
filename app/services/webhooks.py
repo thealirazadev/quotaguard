@@ -7,8 +7,6 @@ An enqueue failure is logged and swallowed: a warning is never worth failing an
 admission decision for.
 """
 
-import hashlib
-import hmac
 import json
 import logging
 import random
@@ -22,6 +20,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.db import SessionLocal
 from app.models import ApiKey, Plan, WebhookOutbox, to_iso_utc, utcnow
+from app.services import signing
 from app.services.keycache import ResolvedKey
 
 logger = logging.getLogger("quotaguard.webhooks")
@@ -122,28 +121,20 @@ def compute_next_attempt(attempt_num: int) -> datetime:
 
 
 def sign_payload(payload: str) -> str:
-    """Compute HMAC-SHA256 signature over the payload body when secret is set."""
-    settings = get_settings()
-    if not settings.qg_webhook_secret:
-        return ""
-    sig = hmac.new(
-        settings.qg_webhook_secret.encode(),
-        payload.encode(),
-        hashlib.sha256,
-    ).hexdigest()
-    return f"sha256={sig}"
+    """The body-only signature when a secret is set; kept for the original contract."""
+    secret = get_settings().qg_webhook_secret
+    return signing.body_signature(secret, payload.encode()) if secret else ""
 
 
 def deliver_one(db: Session, row: WebhookOutbox, plan: Plan) -> bool:
     """POST the webhook and update the row. Returns True on success (2xx), False on failure."""
     settings = get_settings()
-    signature = sign_payload(row.payload)
     headers = {
         "User-Agent": USER_AGENT,
         "X-QuotaGuard-Event": EVENT,
     }
-    if signature:
-        headers[SIGNATURE_HEADER] = signature
+    # Signed per attempt, so every retry carries its own fresh timestamp.
+    headers.update(signing.signature_headers(settings.qg_webhook_secret, row.payload.encode()))
 
     try:
         with httpx.Client() as client:
