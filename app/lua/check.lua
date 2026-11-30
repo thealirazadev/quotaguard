@@ -123,18 +123,10 @@ local sustained_ok = (count + 1) <= sustained_limit
 local used = tonumber(redis.call('GET', qkey)) or 0
 local quota_ok = (used + cost) <= quota_hard
 
--- 6. Decision: every layer agrees, or nothing is consumed.
+-- 6. Decision: every layer agrees, or nothing is consumed. Which layer a deny is
+-- reported against is settled in step 8, once each denier's wait is known.
 local allowed = burst_ok and sustained_ok and quota_ok
 local deny_layer = ''
-if not allowed then
-  if not burst_ok then
-    deny_layer = 'burst'
-  elseif not sustained_ok then
-    deny_layer = 'sustained'
-  else
-    deny_layer = 'quota'
-  end
-end
 
 -- 7. Consume, only when admitted.
 local new_used = used
@@ -187,15 +179,22 @@ if q_remaining < 0 then
 end
 local q_reset = month_end_s - now_s
 
+-- On a deny, report the layer that keeps the request out longest. Several layers can
+-- deny at once (an empty bucket on a spent month), and the one that clears first is the
+-- wrong one to name: a client retrying at its reset would only be denied again. Ties go
+-- to the fixed order burst, sustained, quota; strict > keeps the earlier layer.
 local retry_after = 0
 if not allowed then
   if not burst_ok then
+    deny_layer = 'burst'
     retry_after = math.ceil((cost * UTOK - tokens) / rate_utok)
   end
-  if not sustained_ok and s_reset > retry_after then
+  if not sustained_ok and (deny_layer == '' or s_reset > retry_after) then
+    deny_layer = 'sustained'
     retry_after = s_reset
   end
-  if not quota_ok and q_reset > retry_after then
+  if not quota_ok and (deny_layer == '' or q_reset > retry_after) then
+    deny_layer = 'quota'
     retry_after = q_reset
   end
 end
