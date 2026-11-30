@@ -1,11 +1,14 @@
 """TTL cache mapping sha256(api_key) to the resolved key, limits, and plan policy.
 
 The check path must not touch SQLite per request, so a hit answers from process
-memory and a miss resolves in a threadpool (the check route is async). Admin
-mutations invalidate the whole cache in-process; anything else is bounded by
+memory and a miss resolves in a threadpool (the check route is async), with
+concurrent misses on the same secret sharing one lookup. Admin mutations
+invalidate the whole cache in-process; anything else is bounded by
 KEY_CACHE_TTL_SECONDS.
 """
 
+import asyncio
+import functools
 import logging
 from dataclasses import dataclass
 from time import monotonic
@@ -23,9 +26,11 @@ from app.services import keys as keys_service
 
 logger = logging.getLogger("quotaguard.keycache")
 
-# The check route hashes whatever secret it is handed, so the miss entries below are
-# sized by the caller. Past this many entries the cache is dropped whole, the same
-# thing an admin mutation does: at most one SQLite lookup per active key afterwards.
+# The check route hashes whatever secret it is handed, so cached misses are sized by an
+# unauthenticated caller. They live in their own map, and past this many entries only
+# that map is dropped: a flood of bogus secrets can no longer evict the real keys and
+# push every live caller back onto SQLite. Real keys are bounded by the keys an admin
+# issued; the same cap applies to them as a backstop.
 MAX_CACHE_ENTRIES = 10_000
 
 
@@ -46,11 +51,18 @@ class ResolvedKey:
     redis_down_policy: str
 
 
-# digest -> (expires_at monotonic, resolved key or None for a known-unknown key)
-_cache: dict[str, tuple[float, ResolvedKey | None]] = {}
+# digest -> (expires_at monotonic, resolved key)
+_cache: dict[str, tuple[float, ResolvedKey]] = {}
+# digest -> expires_at monotonic, for secrets that match no key
+_misses: dict[str, float] = {}
+# (digest, generation) -> the lookup in flight for that digest. Concurrent misses on one
+# secret share it, so a hot key whose entry just expired costs one SQLite query rather
+# than one threadpool slot per waiting request.
+_inflight: dict[tuple[str, int], asyncio.Task[ResolvedKey | None]] = {}
 # Bumped by every invalidation. A lookup that was already in flight read the row
 # before the mutation committed, so it must not write that snapshot back into the
-# cleared cache: it would resurrect the pre-mutation key for a whole TTL.
+# cleared cache: it would resurrect the pre-mutation key for a whole TTL. For the same
+# reason a request arriving after an invalidation never joins a lookup started before it.
 _generation = 0
 
 
@@ -59,6 +71,7 @@ def invalidate() -> None:
     global _generation
     _generation += 1
     _cache.clear()
+    _misses.clear()
 
 
 def _load(digest: str) -> ResolvedKey | None:
@@ -86,24 +99,57 @@ def _load(digest: str) -> ResolvedKey | None:
         session.close()
 
 
+def _store(digest: str, resolved: ResolvedKey | None, expires_at: float) -> None:
+    if resolved is None:
+        if len(_misses) >= MAX_CACHE_ENTRIES:
+            logger.warning("key cache miss entries reached %s, dropped", MAX_CACHE_ENTRIES)
+            _misses.clear()
+        _misses[digest] = expires_at
+        return
+    if len(_cache) >= MAX_CACHE_ENTRIES:
+        logger.warning("key cache reached %s entries, dropped", MAX_CACHE_ENTRIES)
+        _cache.clear()
+    _cache[digest] = (expires_at, resolved)
+
+
+async def _lookup(digest: str, generation: int) -> ResolvedKey | None:
+    started = monotonic()
+    resolved = await run_in_threadpool(_load, digest)
+    ttl = get_settings().key_cache_ttl_seconds
+    if ttl > 0 and generation == _generation:
+        # Misses are cached too, so a flood of bogus keys cannot turn into a SQLite
+        # query per request; a real secret is random enough never to collide with one.
+        _store(digest, resolved, started + ttl)
+    return resolved
+
+
+def _finished(flight: tuple[str, int], task: asyncio.Task[ResolvedKey | None]) -> None:
+    _inflight.pop(flight, None)
+    if not task.cancelled():
+        # Every waiter may have been cancelled; mark the error as seen so it is not
+        # reported again as an unretrieved task exception.
+        task.exception()
+
+
 async def resolve(api_key: str) -> ResolvedKey | None:
     """Resolve a plaintext secret. None means no key with that hash exists."""
     # Imported as a module, not a symbol: keys.py invalidates this cache, and the
     # attribute lookup happens at call time so the two modules can import each other.
     digest = keys_service.hash_secret(api_key)
-    entry = _cache.get(digest)
     now = monotonic()
+    entry = _cache.get(digest)
     if entry is not None and entry[0] > now:
         return entry[1]
-    generation = _generation
-    resolved = await run_in_threadpool(_load, digest)
-    ttl = get_settings().key_cache_ttl_seconds
-    if ttl > 0 and generation == _generation:
-        # Misses are cached too, so a flood of bogus keys cannot turn into a
-        # SQLite query per request; a real secret is random enough never to
-        # collide with a cached miss.
-        if len(_cache) >= MAX_CACHE_ENTRIES:
-            logger.warning("key cache reached %s entries, dropped", MAX_CACHE_ENTRIES)
-            _cache.clear()
-        _cache[digest] = (now + ttl, resolved)
-    return resolved
+    missed_until = _misses.get(digest)
+    if missed_until is not None and missed_until > now:
+        return None
+
+    flight = (digest, _generation)
+    task = _inflight.get(flight)
+    if task is None:
+        task = asyncio.ensure_future(_lookup(*flight))
+        _inflight[flight] = task
+        task.add_done_callback(functools.partial(_finished, flight))
+    # Shielded: a waiter whose request is cancelled must not cancel the lookup the
+    # other waiters are sharing.
+    return await asyncio.shield(task)
