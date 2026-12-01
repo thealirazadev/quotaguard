@@ -3,7 +3,7 @@
 import pytest
 
 from app.config import get_settings
-from app.deps import require_service_token
+from app.deps import require_service_token, token_matches
 from app.errors import UnauthorizedError
 from app.main import app
 from tests.conftest import ADMIN_HEADERS
@@ -114,3 +114,54 @@ async def test_responses_echo_a_request_id(client, script):
 
     assert generated.headers["X-Request-ID"]
     assert echoed.headers["X-Request-ID"] == "abc123"
+
+
+# Starlette decodes header bytes as latin-1, so these arrive as non-ASCII str values, which
+# hmac.compare_digest refuses outright.
+NON_ASCII_TOKENS = ["café".encode("latin-1"), b"\xff\xfe\x00junk", "töken".encode()]
+
+
+@pytest.mark.parametrize("token", NON_ASCII_TOKENS)
+async def test_a_non_ascii_admin_token_is_a_401_not_a_500(client, token):
+    for path in ("/admin/plans", "/v1/usage/k_1"):
+        response = await client.get(path, headers=[(b"x-admin-token", token)])
+
+        assert response.status_code == 401, path
+        assert response.json()["error"]["code"] == "unauthorized"
+
+
+@pytest.mark.parametrize("token", NON_ASCII_TOKENS)
+async def test_a_non_ascii_service_token_is_a_401_not_a_500(client, token):
+    configured = get_settings().model_copy(update={"qg_service_token": "service-token"})
+    app.dependency_overrides[get_settings] = lambda: configured
+    body = {"api_key": "qk_nosuchkey", "resource": "search"}
+    try:
+        response = await client.post("/v1/check", json=body, headers=[(b"x-service-token", token)])
+    finally:
+        app.dependency_overrides.pop(get_settings, None)
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "unauthorized"
+
+
+async def test_a_non_ascii_configured_token_matches_its_utf8_bytes(client):
+    configured = get_settings().model_copy(update={"qg_admin_token": "sésame-ключ"})
+    app.dependency_overrides[get_settings] = lambda: configured
+    try:
+        right = await client.get(
+            "/admin/plans", headers=[(b"x-admin-token", configured.qg_admin_token.encode())]
+        )
+        wrong = await client.get("/admin/plans", headers=[(b"x-admin-token", b"sesame")])
+    finally:
+        app.dependency_overrides.pop(get_settings, None)
+
+    assert right.status_code == 200
+    assert wrong.status_code == 401
+
+
+def test_token_matches_accepts_only_the_exact_token():
+    assert token_matches("service-token", "service-token")
+    assert not token_matches(None, "service-token")
+    assert not token_matches("", "service-token")
+    assert not token_matches("service-token ", "service-token")
+    assert not token_matches("☃", "service-token")
