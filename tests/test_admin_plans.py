@@ -38,6 +38,10 @@ async def test_duplicate_slug_conflicts(client, make_plan):
         ("name", ""),
         ("redis_down_policy", "fail_sometimes"),
         ("webhook_url", "ftp://ops.example.com"),
+        ("webhook_url", "http://[::1"),
+        ("webhook_url", "http://"),
+        ("webhook_url", "https://ops.example.com/hooks quota"),
+        ("webhook_url", "https://ops.example.com:99999/hooks"),
     ],
 )
 async def test_out_of_bounds_values_are_rejected(client, field, value):
