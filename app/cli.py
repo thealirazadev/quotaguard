@@ -228,6 +228,13 @@ def _usage(session, args: argparse.Namespace) -> int:
     if args.json:
         _dump(report)
         return 0
+    if report["degraded"]:
+        print(
+            _color("warning:", "33", sys.stderr)
+            + " Redis is unreachable, so the current month shows its last rollup and may be"
+            " behind.",
+            file=sys.stderr,
+        )
     rows = [
         [m["month"], f"{m['used']:,}", f"{m['quota']:,}", f"{m['remaining']:,}", m["source"]]
         for m in report["months"]

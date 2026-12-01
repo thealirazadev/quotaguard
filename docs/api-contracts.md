@@ -167,8 +167,9 @@ strings onto its own response unchanged.
 
 ### GET /v1/usage/{key_id}?months=N
 
-Admin token. `months` 1-24, default 3. Current month is read live from Redis; prior months from
-rollups; months with no traffic are omitted.
+Admin token. `months` 1-24, default 3. The current month is named by Redis `TIME`, the same
+clock the check script charges by, and read live from Redis; prior months come from rollups;
+months with no traffic are omitted.
 
 ```json
 {
@@ -176,6 +177,7 @@ rollups; months with no traffic are omitted.
     "key_id": "k_1a2b3c4d5e6f",
     "name": "acme production",
     "plan": "pro",
+    "degraded": false,
     "months": [
       { "month": "2026-07", "used": 12401, "quota": 500000, "remaining": 487599,
         "soft_threshold_crossed": false, "source": "live" },
@@ -187,6 +189,11 @@ rollups; months with no traffic are omitted.
 ```
 
 `404 not_found` for an unknown key id. Revoked keys still report their history.
+
+When Redis cannot be reached the report is still `200`, built from SQLite alone, with
+`degraded: true`: the current month (by the host clock, the only one available) appears with
+`source: "rollup"` if a rollup has persisted it, and may be behind live usage by up to one rollup
+interval. A SQLite error is a `500 internal_error`, never an empty history.
 
 ### GET /health
 

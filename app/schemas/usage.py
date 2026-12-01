@@ -20,6 +20,13 @@ class UsageReport(BaseModel):
     key_id: str = Field(description="Key identifier")
     name: str = Field(description="Key name")
     plan: str = Field(description="Plan slug")
+    degraded: bool = Field(
+        default=False,
+        description=(
+            "Redis could not be reached: the current month, if present, comes from its last "
+            "rollup and may be behind"
+        ),
+    )
     months: list[UsageMonth] = Field(
         description="Months in order (current live month first, then prior rollups)"
     )
