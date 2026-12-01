@@ -33,7 +33,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.db import SessionLocal
 from app.models import ApiKey, Rollup, WebhookOutbox
 from app.redis_client import get_pool
-from app.services import webhooks
+from app.services import lease, webhooks
 
 logger = logging.getLogger("quotaguard.rollup")
 
@@ -118,6 +118,8 @@ def acquire_lock(pool: Redis) -> str:
     try:
         result = pool.execute_command("SET", LOCK_KEY, token, "NX", "PX", LOCK_TIMEOUT_MS)
         if result:
+            # Renewed until release, so a run longer than the TTL keeps the lock.
+            lease.keep_alive(pool, LOCK_KEY, token, LOCK_TIMEOUT_MS)
             return token
         raise LockNotAcquired("Another rollup holds the lock")
     except RedisError as exc:
@@ -126,6 +128,7 @@ def acquire_lock(pool: Redis) -> str:
 
 def release_lock(pool: Redis, token: str) -> None:
     """Release the lock only if this run still holds it (compare-and-delete in unlock.lua)."""
+    lease.stop_keeping_alive(LOCK_KEY, token)
     try:
         pool.eval(_lua("unlock"), 1, LOCK_KEY, token)
     except RedisError as exc:
