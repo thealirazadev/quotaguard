@@ -218,6 +218,7 @@ def _key_revoke(session, args: argparse.Namespace) -> int:
 
 
 def _usage(session, args: argparse.Namespace) -> int:
+    from app.schemas.usage import UsageReport
     from app.services import usage as usage_service
 
     if not 1 <= args.months <= 24:
@@ -225,6 +226,8 @@ def _usage(session, args: argparse.Namespace) -> int:
     report = usage_service.get_usage_report(session, args.key_id, args.months)
     if report is None:
         return _fail(f"no key with id {args.key_id}.")
+    # Through the response schema, so remaining and over_quota match the HTTP report.
+    report = UsageReport(**report).model_dump()
     if args.json:
         _dump(report)
         return 0
@@ -234,6 +237,9 @@ def _usage(session, args: argparse.Namespace) -> int:
     ]
     if rows:
         print(_table(["month", "used", "quota", "remaining", "source"], rows))
+        for m in report["months"]:
+            if m["over_quota"]:
+                _say(f"{m['month']}: {m['over_quota']:,} over a quota lowered below usage", args)
     else:
         _say(f"no usage recorded for {args.key_id}", args)
     return 0
