@@ -227,10 +227,12 @@ to make the ZSET member unique, never as a time source.
    `now_us .. "-" .. request_id`; `PEXPIRE` window `window_us / 1000 + 60000`.
    `new_used = INCRBY qkey cost`; if `new_used == cost` (first write this month)
    `EXPIREAT qkey month_end_s + 3888000` (45 days grace).
-   **Soft threshold**: if `quota_soft > 0 and used < quota_soft and new_used >= quota_soft` then
+   On deny nothing is consumed (the step 4 trim removes only already-expired members).
+   **Soft threshold** (allow or deny): if `quota_soft > 0 and new_used >= quota_soft` then
    `soft_crossed = SETNX fkey 1` (1 for exactly one caller ever, even under concurrency) and on
-   success `EXPIREAT fkey month_end_s + 3888000`. On deny nothing is written (the step 4 trim
-   removes only already-expired members and is the single allowed mutation on the deny path).
+   success `EXPIREAT fkey month_end_s + 3888000`. Usually the admitted check that crosses the
+   line wins the SETNX; a quota lowered below usage already counted puts the key past the line
+   with no crossing, and then the next check, admitted or denied, raises the warning.
 8. **Reporting values.**
    - burst: `limit` = cap tokens, `remaining = floor(tokens / 1e6)` (post-decision),
      `reset = ceil((cap_utok - tokens) / rate_utok)` seconds until full; on a burst deny
@@ -238,7 +240,7 @@ to make the ZSET member unique, never as a time source.
    - sustained: `limit`, `remaining = sustained_limit - count'` (post-decision),
      `reset = ceil((oldest_score + window_us - now_us) / 1e6)` for the first member after trim
      (0 when empty); on deny `retry = reset`.
-   - quota: `limit = quota_hard`, `used` (post-decision), `remaining = quota_hard - used`,
+   - quota: `limit = quota_hard`, `used` (post-decision), `remaining = max(quota_hard - used, 0)`,
      `reset = month_end_s - now_s`; on deny `retry = reset`.
    - `retry_after` = max `retry` over all denying layers; 0 when allowed.
 
@@ -305,15 +307,15 @@ on a different revision can render its own headers.
 | Rollup overlap (scheduler + CLI, or a duplicate process) | Advisory lock `SET qg:lock:rollup <token> NX PX 120000`; the loser logs `rollup.skipped_locked` and exits. Release is compare-and-delete (`unlock.lua`) so an expired lock is never deleted by a stale holder. A run must finish within the lock TTL; the SCAN is batched (COUNT 500) and bounded by live key count. |
 | Process crash between soft-flag SETNX and outbox insert | The flag is set but no webhook row exists; rollup reconciliation inserts the missing row (used >= threshold and no outbox row for key+month+kind). The outbox unique constraint makes hot-path enqueue and reconciliation race-safe. |
 | Month boundary during traffic | The month is derived per script run from Redis TIME; checks straddling the boundary atomically hit different month keys, no torn state. |
-| Key revoked or limits changed | The in-process cache is invalidated immediately by the admin mutation; worst-case staleness elsewhere is `KEY_CACHE_TTL_SECONDS`. |
+| Key revoked or limits changed | The in-process cache is invalidated immediately by the admin mutation; worst-case staleness elsewhere is `KEY_CACHE_TTL_SECONDS`. A monthly quota lowered below the month's usage denies every further check with `remaining: 0`, fires the soft warning if it has not fired, and shows in the usage report as `remaining: 0` with the excess in `over_quota`. |
 
 ## Correctness invariants
 
 1. **No over-admission.** All admission state is read and written inside one Lua script, which
    Redis executes serially: N concurrent checks against remaining budget M admit exactly
    min(N, M). Asserted by a concurrency test against real Redis, re-run on any script change.
-2. **All-or-nothing consumption.** A deny consumes nothing from any layer; its only write is
-   trimming already-expired window members.
+2. **All-or-nothing consumption.** A deny consumes nothing from any layer; its only writes are
+   trimming already-expired window members and, at most once per month, the soft flag.
 3. **One clock.** Redis TIME inside the script is the only time source for decisions and resets.
 4. **Conservative integer math.** Bucket state is integral; every rounding in the refill path
    under-credits by less than one microtoken and never accumulates.
