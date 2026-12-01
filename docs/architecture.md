@@ -361,7 +361,7 @@ External runtime services: Redis 7.x (required), the operator's webhook endpoint
 | `ROLLUP_INTERVAL_SECONDS` | no       | `300`                            | rollup loop period; `0` disables the loop |
 | `WEBHOOK_TIMEOUT_SECONDS` | no       | `5`                              | per-attempt webhook POST timeout          |
 | `WEBHOOK_MAX_ATTEMPTS`    | no       | `5`                              | attempts before `webhook.exhausted`       |
-| `QG_WEBHOOK_SECRET`       | no       | (unset)                          | when set, sign webhook bodies (HMAC-SHA256) |
+| `QG_WEBHOOK_SECRET`       | no       | (unset)                          | when set, sign webhook attempts (HMAC-SHA256, timestamped) |
 | `LOG_LEVEL`               | no       | `INFO`                           | structured logger level                   |
 
 `.env.example` mirrors this table with dummy values.

@@ -20,7 +20,9 @@ steps to reproduce. You should get a reply within 72 hours.
 - Unknown and revoked keys are answered without touching Redis.
 - Resource names are restricted to a fixed character set and length, and `cost` is bounded to
   1-1000. Malformed input returns `422` in the standard error envelope.
-- Webhook bodies can be signed with HMAC-SHA256 (`sha256=` signature) when a signing secret is
-  configured.
+- Webhook bodies can be signed with HMAC-SHA256 when a signing secret is configured. Each attempt
+  carries a timestamp bound into `X-QuotaGuard-Signature-V2`, so receivers can reject replays
+  outside a short window; see "Verifying a delivery" in `docs/api-contracts.md`. The older
+  body-only `X-QuotaGuard-Signature` is still sent for compatibility but does not stop replays.
 - Each plan chooses its Redis-down policy: `fail_open` (logged and marked degraded) or
   `fail_closed`.
