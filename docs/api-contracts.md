@@ -159,7 +159,10 @@ for the key's current limits (waiting cannot help), so it carries no `Retry-Afte
 **Header contract** (draft-ietf-httpapi-ratelimit-headers-07): `RateLimit` carries the denying
 layer on deny, else the most constrained layer (smallest remaining/limit ratio, tie to the
 shorter window); `RateLimit-Policy` lists burst, sustained, monthly as `<quota>;w=<seconds>`;
-`Retry-After` (deny only) is the largest reset among denying layers. The gateway copies these
+`Retry-After` (deny only) is the largest reset among denying layers. When more than one layer
+denies, `reason` and `RateLimit` name the one with that largest wait (ties in the order burst,
+sustained, quota), so an empty bucket on a spent month reports `quota` and the month-end reset
+rather than a one-second bucket refill that would only be denied again. The gateway copies these
 strings onto its own response unchanged.
 
 ### GET /v1/usage/{key_id}?months=N

@@ -205,3 +205,59 @@ async def test_the_script_survives_a_flushed_script_cache(script, redis_client, 
     assert (await checker.run_check(key, "search", 1)).allowed
     await redis_client.script_flush()
     assert (await checker.run_check(key, "search", 1)).allowed
+
+
+async def test_a_spent_month_is_reported_over_an_empty_bucket(script, resolved):
+    # Both layers deny the sixth check. Naming the bucket sent clients back after one
+    # second, into a quota that stays spent until the month ends.
+    key = resolved(
+        key_id="k_binding0001", burst_capacity=5, burst_refill_per_sec=1, monthly_quota=5
+    )
+    for _ in range(5):
+        assert (await checker.run_check(key, "search", 1)).allowed
+
+    denied = await checker.run_check(key, "search", 1)
+
+    assert not denied.allowed
+    assert denied.burst_remaining == 0
+    assert denied.deny_layer == "quota"
+    assert denied.retry_after == denied.quota_reset
+    out = checker.to_out(key, denied)
+    assert out.reason == "quota"
+    assert out.headers["RateLimit"] == f"limit=5, remaining=0, reset={denied.quota_reset}"
+    assert out.headers["Retry-After"] == str(denied.quota_reset)
+
+
+async def test_a_full_window_is_reported_over_a_bucket_that_refills_sooner(script, resolved):
+    key = resolved(
+        key_id="k_binding0002",
+        burst_capacity=3,
+        burst_refill_per_sec=1,
+        sustained_limit=3,
+        sustained_window_seconds=60,
+    )
+    for _ in range(3):
+        assert (await checker.run_check(key, "search", 1)).allowed
+
+    denied = await checker.run_check(key, "search", 1)
+
+    assert denied.deny_layer == "sustained"
+    assert denied.retry_after == denied.sustained_reset
+    assert 58 <= denied.retry_after <= 60
+
+
+async def test_the_bucket_is_still_named_when_it_is_the_longest_wait(script, resolved):
+    # Bucket refills one token per second, the window empties sooner than the bucket.
+    key = resolved(
+        key_id="k_binding0003",
+        burst_capacity=10,
+        burst_refill_per_sec=1,
+        sustained_limit=1000,
+        sustained_window_seconds=1,
+    )
+
+    assert (await checker.run_check(key, "search", 10)).allowed
+    denied = await checker.run_check(key, "search", 5)
+
+    assert denied.deny_layer == "burst"
+    assert 4 <= denied.retry_after <= 5

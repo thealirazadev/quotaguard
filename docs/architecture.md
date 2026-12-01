@@ -222,8 +222,8 @@ to make the ZSET member unique, never as a time source.
 4. **Window trim + read.** `ZREMRANGEBYSCORE` window `-inf` `(now_us - window_us)` on every check,
    allow or deny (the memory bound); `count = ZCARD`; sustained allows iff `count + 1 <= sustained_limit`.
 5. **Quota read.** `used = tonumber(GET qkey) or 0`. Quota allows iff `used + cost <= quota_hard`.
-6. **Decision.** `allowed = burst and sustained and quota`. `deny_layer` = first denier in the
-   fixed order burst, sustained, quota; empty string when allowed.
+6. **Decision.** `allowed = burst and sustained and quota`. `deny_layer` is chosen in step 8
+   from the denying layers' waits; empty string when allowed.
 7. **Consume (only when allowed).** `tokens = tokens - cost * 1e6`; `HSET` bucket `t`, `ts`;
    `PEXPIRE` bucket `ceil(cap_utok / rate_utok) * 1000 + 60000`. `ZADD` window `now_us`
    `now_us .. "-" .. request_id`; `PEXPIRE` window `window_us / 1000 + 60000`.
@@ -242,7 +242,9 @@ to make the ZSET member unique, never as a time source.
      (0 when empty); on deny `retry = reset`.
    - quota: `limit = quota_hard`, `used` (post-decision), `remaining = quota_hard - used`,
      `reset = month_end_s - now_s`; on deny `retry = reset`.
-   - `retry_after` = max `retry` over all denying layers; 0 when allowed.
+   - `retry_after` = max `retry` over all denying layers; 0 when allowed. `deny_layer` is the
+     denier with that max `retry`, ties going to the fixed order burst, sustained, quota, so the
+     layer named on a deny is the one that actually decides when a retry can pass.
 
 **Return tuple** (flat array; redis-py delivers integers and byte strings):
 
