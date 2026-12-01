@@ -1,7 +1,7 @@
 -- Atomic admission decision: burst bucket, sliding window, monthly quota.
 -- Redis runs this serially, so the whole decision is one indivisible step: all three
 -- layers must allow before anything is consumed, and a deny writes nothing except the
--- trim of already-expired window members.
+-- trim of already-expired window members and, once per key per month, the soft flag.
 --
 -- KEYS: [1] bucket hash qg:b:{key_id}:{resource}
 --       [2] window zset qg:s:{key_id}:{resource}
@@ -145,13 +145,17 @@ if allowed then
   if new_used == cost then
     redis.call('EXPIREAT', qkey, n2s(month_end_s + 3888000))
   end
+end
 
-  if quota_soft > 0 and used < quota_soft and new_used >= quota_soft then
-    -- SETNX returns 1 for exactly one caller ever, even under concurrency.
-    soft_crossed = redis.call('SETNX', fkey, 1)
-    if soft_crossed == 1 then
-      redis.call('EXPIREAT', fkey, n2s(month_end_s + 3888000))
-    end
+-- Soft threshold: raised by the first check that sees the month at or past it, admitted or
+-- not. Normally that is the admitted check that crosses it, but a quota lowered below usage
+-- already counted (a key override or plan change mid-month) puts the key past the line with
+-- no check ever crossing it; its owner is still owed the warning, even if every check from
+-- here on is denied. SETNX returns 1 for exactly one caller ever, even under concurrency.
+if quota_soft > 0 and new_used >= quota_soft then
+  soft_crossed = redis.call('SETNX', fkey, 1)
+  if soft_crossed == 1 then
+    redis.call('EXPIREAT', fkey, n2s(month_end_s + 3888000))
   end
 end
 

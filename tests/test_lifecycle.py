@@ -264,6 +264,7 @@ async def test_usage_falls_back_to_the_rollup_when_redis_lost_the_month(client, 
         "used": 8,
         "quota": 10,
         "remaining": 2,
+        "over_quota": 0,
         "soft_threshold_crossed": False,
         "source": "rollup",
     }
