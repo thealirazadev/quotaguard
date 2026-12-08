@@ -168,8 +168,15 @@ local s_remaining = sustained_limit - count_after
 if s_remaining < 0 then
   s_remaining = 0
 end
+-- The member whose expiry frees a slot. That is the oldest one, unless the limit was lowered
+-- below what the window already holds (a plan change or key override): then every member
+-- above the new limit has to leave first, and the oldest leaving frees nothing.
 local s_reset = 0
-local oldest = redis.call('ZRANGE', skey, 0, 0, 'WITHSCORES')
+local blocking = count_after - sustained_limit
+if blocking < 0 then
+  blocking = 0
+end
+local oldest = redis.call('ZRANGE', skey, blocking, blocking, 'WITHSCORES')
 if oldest[2] then
   s_reset = math.ceil((tonumber(oldest[2]) + window_us - now_us) / UTOK)
   if s_reset < 0 then

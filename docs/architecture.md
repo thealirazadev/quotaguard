@@ -242,8 +242,10 @@ to make the ZSET member unique, never as a time source.
      `reset = ceil((cap_utok - tokens) / rate_utok)` seconds until full; on a burst deny
      `retry = ceil((cost * 1e6 - tokens) / rate_utok)` seconds until this cost could pass.
    - sustained: `limit`, `remaining = sustained_limit - count'` (post-decision),
-     `reset = ceil((oldest_score + window_us - now_us) / 1e6)` for the first member after trim
-     (0 when empty); on deny `retry = reset`.
+     `reset = ceil((score + window_us - now_us) / 1e6)` for the member at rank
+     `max(count' - sustained_limit, 0)` after trim, the one whose expiry frees a slot: the
+     oldest, unless the limit was lowered below the members already held (0 when empty); on
+     deny `retry = reset`.
    - quota: `limit = quota_hard`, `used` (post-decision), `remaining = max(quota_hard - used, 0)`,
      `reset = month_end_s - now_s`; on deny `retry = reset`.
    - `retry_after` = max `retry` over all denying layers; 0 when allowed. `deny_layer` is the

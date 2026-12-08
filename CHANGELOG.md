@@ -8,6 +8,9 @@
 - Latency smoke test for the check path.
 
 ### Fixed
+- After a sustained limit is lowered below the requests a window already holds, a deny's
+  `Retry-After` and the sustained `reset` name the expiry that actually frees a slot, not the
+  oldest request's, which sent clients back into another deny.
 - A rollup run reads only the rollup and webhook rows for the months it syncs, instead of
   every month a key ever had: with 2,000 keys and three years of history a steady-state run
   went from 7.8 s to 1.3 s.

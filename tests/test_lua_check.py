@@ -261,3 +261,29 @@ async def test_the_bucket_is_still_named_when_it_is_the_longest_wait(script, res
 
     assert denied.deny_layer == "burst"
     assert 4 <= denied.retry_after <= 5
+
+
+async def test_a_lowered_sustained_limit_names_the_wait_until_a_slot_really_frees(
+    script, redis_client, resolved
+):
+    # The window holds ten members, six of them 50 s old, when the limit drops to four.
+    # One expiry no longer frees a slot: seven must leave, and the seventh is a fresh one.
+    # The reset used to be the oldest member's expiry, so clients came back after ~10 s
+    # into another deny.
+    key = resolved(
+        key_id="k_lowered0001", sustained_limit=4, sustained_window_seconds=60, **LOOSE
+    )
+    _, window, _, _ = keyspace(key.key_id)
+    seconds, micros = await redis_client.time()
+    now_us = seconds * UTOK + micros
+    for index in range(10):
+        score = now_us - 50 * UTOK + index if index < 6 else now_us - 1000 + index
+        await redis_client.zadd(window, {f"{score}-seed{index}": score})
+
+    denied = await checker.run_check(key, "search", 1)
+
+    assert not denied.allowed
+    assert denied.deny_layer == "sustained"
+    assert denied.sustained_remaining == 0
+    assert 59 <= denied.sustained_reset <= 60
+    assert denied.retry_after == denied.sustained_reset
