@@ -201,9 +201,13 @@ def collect(db: Session, counter_names: Iterable[str], current_month: str) -> li
         for api_key in db.scalars(statement):
             keys_by_id[api_key.key_id] = api_key
 
+    # Only the months being synced: a key's older rollups are history no run reads, and
+    # loading them made every tick cost more with each month the service ran.
+    months = sorted({month for _, month in wanted})
     rollups: dict[tuple[int, str], Rollup] = {}
     for chunk in _chunks(sorted(key.id for key in keys_by_id.values()), BATCH_SIZE):
-        for row in db.scalars(select(Rollup).where(Rollup.api_key_id.in_(chunk))):
+        statement = select(Rollup).where(Rollup.api_key_id.in_(chunk), Rollup.month.in_(months))
+        for row in db.scalars(statement):
             rollups[(row.api_key_id, row.month)] = row
 
     syncs = []
@@ -277,11 +281,14 @@ def reconcile_soft_webhooks(db: Session, pool: Redis) -> int:
             for api_key in db.scalars(statement):
                 keys_by_id[api_key.key_id] = api_key
 
+        flagged_months = sorted({month for _, month in flagged})
         enqueued: set[tuple[int, str]] = set()
         for chunk in _chunks(sorted(key.id for key in keys_by_id.values()), BATCH_SIZE):
             rows = db.execute(
                 select(WebhookOutbox.api_key_id, WebhookOutbox.month).where(
-                    WebhookOutbox.api_key_id.in_(chunk), WebhookOutbox.kind == webhooks.KIND
+                    WebhookOutbox.api_key_id.in_(chunk),
+                    WebhookOutbox.kind == webhooks.KIND,
+                    WebhookOutbox.month.in_(flagged_months),
                 )
             )
             enqueued.update((api_key_id, month) for api_key_id, month in rows)

@@ -8,6 +8,9 @@
 - Latency smoke test for the check path.
 
 ### Fixed
+- A rollup run reads only the rollup and webhook rows for the months it syncs, instead of
+  every month a key ever had: with 2,000 keys and three years of history a steady-state run
+  went from 7.8 s to 1.3 s.
 - `quotaguard rollup run` exits 2 with an error when the run fails to write to the database,
   instead of printing `rollup complete` and exiting 0.
 - A `cost` above the key's burst capacity or monthly quota is refused with

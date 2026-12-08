@@ -201,6 +201,43 @@ def test_sql_statements_do_not_grow_with_the_number_of_counters(db, pool, key):
     assert many - one < 5
 
 
+def test_rows_read_per_run_do_not_grow_with_months_of_history(db, pool, key):
+    # A run only syncs the months Redis still holds (the current one and recent ones), but it
+    # used to load every rollup and outbox row a key ever had: years of history were read
+    # and turned into objects on every tick, then thrown away.
+    month = get_current_month()
+    for year in range(2019, 2025):
+        for number in range(1, 13):
+            old = f"{year}-{number:02d}"
+            db.add(Rollup(api_key_id=key.id, month=old, used=4, quota_limit=10))
+            db.add(WebhookOutbox(api_key_id=key.id, month=old, kind="quota_soft", payload="{}"))
+    db.commit()
+    pool.set(counter(key.key_id), 9)
+    pool.set(f"qg:f:{key.key_id}:{month}", 1)
+
+    history_reads: list[tuple[str, tuple]] = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("SELECT") and (
+            "FROM rollups" in statement or "FROM webhook_outbox" in statement
+        ):
+            history_reads.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        stats = rollup.run()
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+    assert stats["upserted"] == 1 and stats["reconciled"] == 1
+    with engine.connect() as conn:
+        rows_read = sum(
+            len(conn.exec_driver_sql(statement, parameters).fetchall())
+            for statement, parameters in history_reads
+        )
+    assert rows_read < 10, rows_read
+
+
 def test_a_held_lock_skips_the_run_and_is_not_released_by_it(db, pool, key):
     pool.set(rollup.LOCK_KEY, "someone-else", px=60_000)
     with pytest.raises(rollup.LockNotAcquired):
