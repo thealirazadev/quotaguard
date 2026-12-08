@@ -2,8 +2,11 @@
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Every secret in .env.example is a "replace-with-..." dummy value.
+EXAMPLE_PLACEHOLDER_PREFIX = "replace-with-"
 
 
 class Settings(BaseSettings):
@@ -27,6 +30,18 @@ class Settings(BaseSettings):
     webhook_max_attempts: int = Field(default=5, ge=1, le=50)
     qg_webhook_secret: str | None = None
     log_level: str = "INFO"
+
+    @field_validator("qg_admin_token", "qg_service_token", "qg_webhook_secret")
+    @classmethod
+    def _not_the_example_value(cls, value: str | None) -> str | None:
+        """Refuse the dummy values .env.example ships with.
+
+        They are public, so a server started from an unedited copy of the example would
+        accept an admin token anyone can read in the repository.
+        """
+        if value is not None and value.startswith(EXAMPLE_PLACEHOLDER_PREFIX):
+            raise ValueError("is still the placeholder from .env.example; set a real secret")
+        return value
 
 
 @lru_cache(maxsize=1)

@@ -370,4 +370,6 @@ External runtime services: Redis 7.x (required), the operator's webhook endpoint
 | `QG_WEBHOOK_SECRET`       | no       | (unset)                          | when set, sign webhook attempts (HMAC-SHA256, timestamped) |
 | `LOG_LEVEL`               | no       | `INFO`                           | structured logger level                   |
 
-`.env.example` mirrors this table with dummy values.
+`.env.example` mirrors this table with dummy values. The three secrets there are
+`replace-with-...` placeholders, and settings refuse any secret still starting with that prefix,
+so an unedited copy cannot start a server with a published admin token.

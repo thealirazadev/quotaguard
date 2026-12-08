@@ -8,6 +8,9 @@
 - Latency smoke test for the check path.
 
 ### Fixed
+- Settings refuse an admin token, service token or webhook secret still set to its
+  `replace-with-...` placeholder from `.env.example`, so an unedited copy no longer starts a
+  server whose admin token is published in the repository.
 - After a sustained limit is lowered below the requests a window already holds, a deny's
   `Retry-After` and the sustained `reset` name the expiry that actually frees a slot, not the
   oldest request's, which sent clients back into another deny.

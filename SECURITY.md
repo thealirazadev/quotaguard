@@ -17,6 +17,8 @@ steps to reproduce. You should get a reply within 72 hours.
   display prefix, so a lost secret cannot be read back.
 - Admin and service tokens are compared in constant time, and every admin route requires
   `X-Admin-Token`. The check route can also require `X-Service-Token`.
+- The server and CLI refuse to start while the admin token, service token or webhook secret is
+  still the `replace-with-...` placeholder from `.env.example`.
 - Unknown and revoked keys are answered without touching Redis.
 - Resource names are restricted to a fixed character set and length, and `cost` is bounded to
   1-1000. Malformed input returns `422` in the standard error envelope.
