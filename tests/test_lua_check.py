@@ -270,9 +270,7 @@ async def test_a_lowered_sustained_limit_names_the_wait_until_a_slot_really_free
     # One expiry no longer frees a slot: seven must leave, and the seventh is a fresh one.
     # The reset used to be the oldest member's expiry, so clients came back after ~10 s
     # into another deny.
-    key = resolved(
-        key_id="k_lowered0001", sustained_limit=4, sustained_window_seconds=60, **LOOSE
-    )
+    key = resolved(key_id="k_lowered0001", sustained_limit=4, sustained_window_seconds=60, **LOOSE)
     _, window, _, _ = keyspace(key.key_id)
     seconds, micros = await redis_client.time()
     now_us = seconds * UTOK + micros
