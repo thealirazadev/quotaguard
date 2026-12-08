@@ -8,6 +8,8 @@
 - Latency smoke test for the check path.
 
 ### Fixed
+- `quotaguard rollup run` exits 2 with an error when the run fails to write to the database,
+  instead of printing `rollup complete` and exiting 0.
 - A `cost` above the key's burst capacity or monthly quota is refused with
   `reason: "cost_exceeds_limit"` and no `Retry-After`, instead of a retry hint that never succeeds.
 - The check path's Redis client is pinned to zero retries, so a timeout can never charge a check

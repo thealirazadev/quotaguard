@@ -327,7 +327,12 @@ def reconcile_soft_webhooks(db: Session, pool: Redis) -> int:
 
 
 def run() -> dict[str, int]:
-    """Run the rollup job under the advisory lock. Returns stats."""
+    """Run the rollup job under the advisory lock. Returns stats.
+
+    Raises LockNotAcquired when another run holds the lock, and lets Redis and database
+    errors through (after rolling back and releasing the lock) so a failed run is never
+    reported as a completed one.
+    """
     pool = get_pool()
     db = SessionLocal()
     lock_token = None
@@ -364,6 +369,9 @@ def run() -> dict[str, int]:
     except SQLAlchemyError as exc:
         db.rollback()
         logger.exception("rollup upsert error: %s", exc.__class__.__name__)
+        # Re-raised so the caller sees a failed run: returning the partial stats made
+        # `quotaguard rollup run` print "rollup complete" and exit 0 after a failed write.
+        raise
     finally:
         if lock_token:
             release_lock(pool, lock_token)

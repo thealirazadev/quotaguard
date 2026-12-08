@@ -398,7 +398,9 @@ rollup complete: 41 counters scanned, 41 upserted, 1 restored, 0 webhooks reconc
 ```
 
 `rollup run` while the scheduler holds the lock prints `skipped: another rollup holds the lock`
-and exits 0.
+and exits 0. A run that cannot write to the database or reach Redis rolls back, releases the
+lock, prints `error: unexpected failure: <error class>.` and exits 2; it never reports
+`rollup complete` for a run that did not finish.
 
 ---
 
