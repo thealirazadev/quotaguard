@@ -154,7 +154,11 @@ persisted value. Bugs found when the rollup path was first run against a real Re
 
 Crossing the soft threshold is detected in the script with `SETNX` on a per-key, per-month flag,
 which returns 1 for exactly one caller even under concurrency, and the check path enqueues one
-outbox row. A delivery loop sends it with optional HMAC signing and retries on a
+outbox row. It does not wait for that SQLite insert: the insert starts in the threadpool and the
+decision goes out at once, because a slow or locked database must not delay an admission
+decision. A warning lost on the way (a crash, an unexpected error) is safe to lose there, since
+the flag stays in Redis and the rollup's reconcile inserts any missing row; shutdown waits up to
+five seconds for inserts still running. A delivery loop sends it with optional HMAC signing and retries on a
 `min(30 * 2^(n-1), 3600)` second backoff with 0.8 to 1.2 jitter, and the rollup reconciles flags
 that have no outbox row. Two fixes found in testing: `webhook.exhausted` was logged on every pass
 for every exhausted row instead of once, and the scheduler ran blocking HTTP and SQLite work on the

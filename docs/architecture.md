@@ -8,7 +8,8 @@ admission decision inside one Lua script, so a decision is atomic and needs exac
 trip. SQLite (SQLAlchemy + Alembic) holds configuration and history: plans, api keys with
 per-key overrides, monthly rollups, and the webhook outbox. The hot path (`POST /v1/check`)
 touches only Redis plus an in-process key cache; SQLite is touched on admin calls, usage reports,
-cache misses, and background jobs (two asyncio loops: rollup and webhook delivery).
+cache misses, the soft-warning outbox insert (started in the background, never awaited by the
+check), and background jobs (two asyncio loops: rollup and webhook delivery).
 
 ## Flow
 

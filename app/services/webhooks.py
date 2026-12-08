@@ -4,9 +4,12 @@ The check path enqueues a row when the script reports the crossing; the unique
 constraint on (api_key_id, month, kind) is what makes the warning at-most-once
 per key per month, so an enqueue that loses the race is a no-op, not an error.
 An enqueue failure is logged and swallowed: a warning is never worth failing an
-admission decision for.
+admission decision for. The check path does not wait for the insert either: it
+starts it in the background and answers; a warning lost there is re-queued by
+the rollup's reconcile from the Redis threshold flag.
 """
 
+import asyncio
 import json
 import logging
 import random
@@ -16,6 +19,7 @@ import httpx
 from sqlalchemy import and_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings
 from app.db import SessionLocal
@@ -111,6 +115,43 @@ def enqueue_soft_warning(key: ResolvedKey, month: str, used: int) -> bool:
         return False
     finally:
         session.close()
+
+
+# Soft-warning inserts running in the background: held so a task is not garbage collected
+# mid-flight, and so shutdown can give them a moment to finish.
+_pending: set[asyncio.Task[bool]] = set()
+
+
+def enqueue_soft_warning_later(key: ResolvedKey, month: str, used: int) -> None:
+    """Start the soft-warning insert in the threadpool and return without waiting for it."""
+    task = asyncio.get_running_loop().create_task(
+        run_in_threadpool(enqueue_soft_warning, key, month, used)
+    )
+    _pending.add(task)
+    task.add_done_callback(_background_done)
+
+
+def _background_done(task: asyncio.Task[bool]) -> None:
+    _pending.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        # enqueue_soft_warning logs database errors itself; anything else lands here instead of
+        # an unretrieved-exception warning. The reconcile re-queues the warning.
+        logger.error(
+            "soft threshold warning could not be enqueued: %s",
+            exc.__class__.__name__,
+            exc_info=exc,
+        )
+
+
+async def wait_for_pending(timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for background inserts; True when none is left running."""
+    if not _pending:
+        return True
+    _, running = await asyncio.wait(set(_pending), timeout=timeout)
+    return not running
 
 
 def compute_next_attempt(attempt_num: int) -> datetime:

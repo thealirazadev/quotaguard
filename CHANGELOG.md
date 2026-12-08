@@ -8,6 +8,9 @@
 - Latency smoke test for the check path.
 
 ### Fixed
+- The check that crosses a key's soft quota threshold no longer waits for the SQLite outbox
+  insert before answering. The insert runs in the background, and the rollup's reconcile
+  re-queues a warning that is lost (for example in a crash).
 - Settings refuse an admin token, service token or webhook secret still set to its
   `replace-with-...` placeholder from `.env.example`, so an unedited copy no longer starts a
   server whose admin token is published in the repository.

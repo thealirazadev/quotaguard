@@ -8,7 +8,6 @@ import logging
 
 from fastapi import APIRouter, Depends
 from redis.exceptions import RedisError
-from starlette.concurrency import run_in_threadpool
 
 from app.deps import require_service_token
 from app.schemas.check import CheckOut, CheckRequest
@@ -90,8 +89,9 @@ async def check(payload: CheckRequest) -> dict:
                 "month": result.month,
             },
         )
-        # SQLite, so off the event loop; the outbox insert never blocks the decision.
-        await run_in_threadpool(webhooks.enqueue_soft_warning, key, result.month, result.quota_used)
+        # Fire and forget: the SQLite insert runs in the threadpool while the decision goes out.
+        # A lost insert is re-queued by the rollup's reconcile from the Redis flag.
+        webhooks.enqueue_soft_warning_later(key, result.month, result.quota_used)
     if not result.allowed:
         logger.info(
             "check denied",

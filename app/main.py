@@ -13,8 +13,11 @@ from app.errors import register_exception_handlers
 from app.logging import RequestIdMiddleware, configure_logging
 from app.routers import admin, check, health, usage
 from app.scheduler import scheduler_lifespan
+from app.services import webhooks
 
 logger = logging.getLogger("quotaguard.app")
+
+SHUTDOWN_WAIT_SECONDS = 5.0
 
 
 @asynccontextmanager
@@ -31,6 +34,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         try:
             yield
         finally:
+            # Give soft-warning inserts still running a moment; the reconcile covers any cut off.
+            await webhooks.wait_for_pending(timeout=SHUTDOWN_WAIT_SECONDS)
             await redis_client.close()
 
 
