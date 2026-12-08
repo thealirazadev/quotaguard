@@ -32,7 +32,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.db import SessionLocal
 from app.models import ApiKey, Rollup, WebhookOutbox
-from app.redis_client import get_pool
+from app.redis_client import get_pool, redis_month
 from app.services import lease, webhooks
 
 logger = logging.getLogger("quotaguard.rollup")
@@ -176,12 +176,6 @@ def month_end_seconds(year: int, month: int) -> int:
     else:
         next_month_date = datetime(year, month + 1, 1, tzinfo=UTC)
     return int(next_month_date.timestamp())
-
-
-def redis_month(pool: Redis) -> str:
-    """The current UTC month by Redis TIME, so the rollup and the check script agree."""
-    seconds, _micros = pool.time()
-    return datetime.fromtimestamp(seconds, tz=UTC).strftime("%Y-%m")
 
 
 def collect(db: Session, counter_names: Iterable[str], current_month: str) -> list[CounterSync]:

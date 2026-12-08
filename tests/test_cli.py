@@ -154,14 +154,14 @@ def test_quiet_suppresses_informational_lines(capsys):
 def test_rollup_that_fails_to_write_exits_two_and_frees_the_lock(capsys, monkeypatch):
     from sqlalchemy.exc import OperationalError
 
-    from app.redis_client import get_pool
+    from app.redis_client import get_pool, redis_month
     from app.services import rollup
 
     pool = get_pool()
     pool.flushdb()
     main(PLAN_ARGS)
     key_id = _issue_key(capsys)
-    pool.set(f"qg:q:{key_id}:{rollup.redis_month(pool)}", 7)
+    pool.set(f"qg:q:{key_id}:{redis_month(pool)}", 7)
 
     def broken_write(*args, **kwargs):
         raise OperationalError("INSERT", {}, Exception("database is locked"))
