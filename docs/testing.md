@@ -76,7 +76,7 @@ green only when lint, format, and the full suite (concurrency tests included) pa
 ## Exact commands
 
 ```bash
-docker run --rm -d -p 6379:6379 redis:7.4-alpine   # local Redis if none is running
+docker run --rm -d -p 127.0.0.1:6379:6379 redis:7.4-alpine  # local Redis, loopback only
 uv sync                                            # install from pyproject + uv.lock
 uv run alembic upgrade head                        # apply migrations (dev database)
 uv run ruff check .                                # lint

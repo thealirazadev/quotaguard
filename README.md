@@ -54,14 +54,14 @@ uv run alembic upgrade head   # create the SQLite schema
 uv run uvicorn app.main:app --workers 1
 ```
 
-`GET /health` answers `{"status": "ok"}`. Every setting is listed in `.env.example` and in the
-environment table in `docs/architecture.md`; `REDIS_URL` and `QG_ADMIN_TOKEN` are required and
-have no defaults.
+`GET /health` answers `{"status": "ok", "redis": "ok"}`. Every setting is listed in
+`.env.example` and in the environment table in `docs/architecture.md`; `REDIS_URL` and
+`QG_ADMIN_TOKEN` are required and have no defaults.
 
 Run a local Redis with Docker if you do not have one:
 
 ```bash
-docker run --rm -d -p 6379:6379 redis:7.4-alpine redis-server --maxmemory-policy noeviction
+docker run --rm -d -p 127.0.0.1:6379:6379 redis:7.4-alpine redis-server --maxmemory-policy noeviction
 ```
 
 ## Checking a request
