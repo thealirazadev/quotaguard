@@ -34,7 +34,7 @@ get_settings.cache_clear()
 from app import redis_client as app_redis  # noqa: E402
 from app.db import SessionLocal, engine  # noqa: E402
 from app.main import app  # noqa: E402
-from app.services import keycache  # noqa: E402
+from app.services import keycache, webhooks  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ADMIN_HEADERS = {"X-Admin-Token": ADMIN_TOKEN}
@@ -115,6 +115,8 @@ async def script():
     registry = app_redis.get_registry()
     await registry.load_all()
     yield registry
+    # A soft-warning insert still running would land in the next test's freshly cleaned tables.
+    await webhooks.wait_for_pending(timeout=5)
     await client.flushdb()
     await app_redis.close()
 

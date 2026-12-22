@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from app.cli import main
 from app.models import ApiKey, Rollup, WebhookOutbox
-from app.services import checker
+from app.services import checker, webhooks
 from tests.conftest import ADMIN_HEADERS
 
 LOOSE = {"burst_capacity": 1_000_000, "burst_refill_per_sec": 100_000}
@@ -113,6 +113,8 @@ async def test_end_to_end_override_below_usage(
     assert decision["layers"]["quota"]["soft_threshold_crossed"] is True
     assert await redis_client.get(quota_key) == "7"
 
+    # The check answers before its outbox insert lands; wait for it rather than race it.
+    assert await webhooks.wait_for_pending(timeout=5)
     api_key_id = db.scalar(select(ApiKey.id).where(ApiKey.key_id == key["key_id"]))
     outbox = db.scalars(select(WebhookOutbox).where(WebhookOutbox.api_key_id == api_key_id)).all()
     assert len(outbox) == 1
