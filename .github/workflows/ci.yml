@@ -51,3 +51,9 @@ jobs:
           version: ${{ env.UV_VERSION }}
       - run: uv sync --locked
       - run: uv run pytest
+      - name: Migrations match the models
+        env:
+          DATABASE_URL: sqlite:///${{ runner.temp }}/migrations-check.db
+          REDIS_URL: redis://localhost:6379/14
+          QG_ADMIN_TOKEN: ci-migrations-check
+        run: uv run alembic upgrade head && uv run alembic check
