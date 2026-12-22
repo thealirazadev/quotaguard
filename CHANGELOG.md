@@ -8,6 +8,11 @@
 - Latency smoke test for the check path.
 
 ### Fixed
+- A webhook receiver can no longer stall delivery: only the status of its reply is used, and
+  at most 64 KB of the reply body is read, within `WEBHOOK_TIMEOUT_SECONDS`. The body was read
+  whole, and the timeout applies to each read, so a reply sent a byte at a time held the one
+  delivery loop (and every other plan's webhooks) indefinitely, and an endless body filled
+  memory.
 - The check that crosses a key's soft quota threshold no longer waits for the SQLite outbox
   insert before answering. The insert runs in the background, and the rollup's reconcile
   re-queues a warning that is lost (for example in a crash).

@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import logging
+import time
 from datetime import UTC, timedelta
 
 import httpx
@@ -243,3 +244,52 @@ def test_backoff_doubles_and_caps_at_an_hour(monkeypatch):
         round((webhooks.compute_next_attempt(n) - now).total_seconds()) for n in (1, 2, 3, 8, 20)
     ]
     assert delays == [30, 60, 120, 3600, 3600]
+
+
+def _reply_endpoint(monkeypatch, status: int, body):
+    """Answer every POST with ``status`` and a streamed ``body``; returns the pulled chunks."""
+    pulled: list[int] = []
+    real_client = httpx.Client
+
+    def chunks():
+        for chunk in body:
+            pulled.append(len(chunk))
+            yield chunk
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, content=chunks())
+
+    monkeypatch.setattr(
+        webhooks.httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler))
+    )
+    return pulled
+
+
+def test_a_huge_reply_body_is_not_read_to_the_end(db, outbox_row, monkeypatch):
+    # 64 MB in 64 KB chunks: only the status matters, so at most a couple of chunks are read.
+    pulled = _reply_endpoint(monkeypatch, 200, (b"x" * 65536 for _ in range(1024)))
+
+    assert webhooks.deliver_webhooks() == 1
+
+    assert stored(db).delivered_at is not None
+    assert sum(pulled) <= 2 * 65536
+
+
+def test_a_slow_reply_body_cannot_hold_an_attempt_past_its_timeout(db, outbox_row, monkeypatch):
+    monkeypatch.setenv("WEBHOOK_TIMEOUT_SECONDS", "1")
+    get_settings.cache_clear()
+
+    def dribble():
+        while True:  # one byte every 0.2 s: no single read ever times out
+            time.sleep(0.2)
+            yield b"."
+
+    pulled = _reply_endpoint(monkeypatch, 503, dribble())
+    started = time.monotonic()
+
+    assert webhooks.deliver_webhooks() == 1
+
+    assert time.monotonic() - started < 3
+    assert stored(db).last_error == "HTTP 503"
+    assert len(pulled) < 15
+    get_settings.cache_clear()

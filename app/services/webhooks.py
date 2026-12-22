@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import random
+import time
 from datetime import datetime, timedelta
 
 import httpx
@@ -42,6 +43,9 @@ MAX_BACKOFF_SECONDS = 3600
 MAX_DOUBLINGS = 17
 # Rows handled per delivery pass, so one pass cannot run unbounded.
 BATCH_SIZE = 50
+# Only the status of a reply matters. Up to this much of its body is read so the connection can
+# be reused; past it, or past the attempt's timeout, the rest is dropped unread.
+MAX_REPLY_BYTES = 64 * 1024
 
 
 def build_payload(
@@ -200,11 +204,11 @@ def deliver_one(
     try:
         if client is None:
             with httpx.Client() as own_client:
-                resp = _post(
+                status = _post(
                     own_client, url, row.payload, headers, settings.webhook_timeout_seconds
                 )
         else:
-            resp = _post(client, url, row.payload, headers, settings.webhook_timeout_seconds)
+            status = _post(client, url, row.payload, headers, settings.webhook_timeout_seconds)
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         _record_failure(db, row, key_id, exc.__class__.__name__)
         return False
@@ -220,27 +224,43 @@ def deliver_one(
         _record_failure(db, row, key_id, exc.__class__.__name__)
         return False
 
-    if 200 <= resp.status_code < 300:
+    if 200 <= status < 300:
         row.delivered_at = utcnow()
         row.last_error = None
         db.commit()
         logger.info(
             "webhook delivered",
-            extra={"key_id": key_id, "month": row.month, "status": resp.status_code},
+            extra={"key_id": key_id, "month": row.month, "status": status},
         )
         return True
-    _record_failure(db, row, key_id, f"HTTP {resp.status_code}")
+    _record_failure(db, row, key_id, f"HTTP {status}")
     return False
 
 
 def _post(
     client: httpx.Client, url: str, payload: str, headers: dict[str, str], timeout: float
-) -> httpx.Response:
+) -> int:
+    """POST one attempt and return the reply's status code.
+
+    The reply body is never needed, and reading it whole let one receiver stall every
+    delivery behind it (the timeout applies per read, so a body sent a byte at a time never
+    trips it) or fill memory with an endless body. At most MAX_REPLY_BYTES are read, within
+    the attempt's timeout.
+    """
+    deadline = time.monotonic() + timeout
     # Redirects are never followed: a 3xx counts as a failed attempt, so the signed body
     # only ever reaches the URL the operator configured.
-    return client.post(
-        url, content=payload, headers=headers, timeout=timeout, follow_redirects=False
-    )
+    with client.stream(
+        "POST", url, content=payload, headers=headers, timeout=timeout, follow_redirects=False
+    ) as resp:
+        read = 0
+        # Raw bytes, so a compressed reply is never inflated; a body the transport already
+        # holds in memory (an in-process transport) has nothing left to read.
+        for chunk in () if resp.is_stream_consumed else resp.iter_raw():
+            read += len(chunk)
+            if read > MAX_REPLY_BYTES or time.monotonic() > deadline:
+                break
+        return resp.status_code
 
 
 def _record_failure(db: Session, row: WebhookOutbox, key_id: str, error: str) -> None:
