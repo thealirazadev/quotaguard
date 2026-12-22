@@ -25,8 +25,10 @@ Implemented: plan and key management, the atomic check endpoint, the quota lifec
   draft-ietf-httpapi-ratelimit-headers-07, in one `EVALSHA` round trip.
 - Two short-window layers per plan: token bucket for burst, sliding window log for sustained
   rate, both scoped per (key, resource) and overridable per key.
-- Monthly quotas keyed by UTC month with a hard cap and a soft threshold that fires exactly one
-  webhook warning per key per month (persistent outbox, retries, optional HMAC signing).
+- Monthly quotas keyed by UTC month with a hard cap and a soft threshold that queues one
+  webhook warning per key per month (persistent outbox, retries, optional HMAC signing). Delivery
+  is at least once: a crash between the receiver's 2xx and the outbox update resends it with the
+  same `X-QuotaGuard-Delivery` id, so receivers should deduplicate on it.
 - Plan and key management via a small admin API and CLI: create plans, issue keys (secret shown
   once, stored hashed), override limits per key, revoke.
 - Idempotent monthly rollups from Redis to SQLite under an advisory lock, with counter restore
